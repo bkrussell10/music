@@ -1,0 +1,12 @@
+#!/bin/bash
+# misync launcher: runs misync.py with the venv-music interpreter.
+# Works from any directory and through a symbolic link.
+SRC="$0"
+while [ -L "$SRC" ]; do
+  T="$(readlink "$SRC")"
+  case "$T" in /*) SRC="$T" ;; *) SRC="$(dirname "$SRC")/$T" ;; esac
+done
+DIR="$(cd "$(dirname "$SRC")" && pwd)"
+PY="$DIR/venv-music/bin/python"
+[ -x "$PY" ] || PY="python3"
+exec "$PY" "$DIR/misync.py" "$@"
