@@ -17,6 +17,9 @@ Install:  python3 -m pip install numpy scipy sounddevice soundfile prompt_toolki
 Run:      misync                      (interactive session, status at the bottom)
           misync ~/Music/my_folder    (same, and load this file or folder)
 Settings: settings.yaml (same folder as this file).
+Analysis: at /load, misync measures tempo and key, the Ollama model lfm3-audio listens to
+          5 clips, and the Ollama model ornith names genre, instruments and layers to add.
+          The result is saved as <music>.misync.yaml and shown in the status.
 Commands: type /help in the session.
 One-shot: misync --selftest | --calibrate | --list-devices
 
@@ -28,6 +31,7 @@ Timing model (all times on the audio stream clock, seconds)
   t0    = t_a - p - e_cal + trim
 """
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -74,7 +78,8 @@ TRK_MAX_PPM = 500.0   # limit of the rate command
 KP, KI = 0.2, 0.01    # default loop gains, 1/s and 1/s^2
 MIN_Q = 25.0          # detector quality. Measured: 46-69 at the true position, 3-17 at a wrong one
 
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.yaml")
+LEGACY_SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.yaml")
+SETTINGS_FILE = os.environ.get("MISYNC_SETTINGS_PATH") or LEGACY_SETTINGS_FILE
 OLD_CAL_FILE = os.path.expanduser("~/.micsync.json")
 EXTS = {".mp3", ".flac", ".wav", ".ogg", ".aiff", ".aif", ".m4a", ".aac", ".alac"}
 BARS = " ▁▂▃▄▅▆▇█"
@@ -207,6 +212,12 @@ class Player:
         self.last_dac = None
         self.notch = False
         self.zi = None
+        self.layer = None               # extra instruments, mono, same timeline as buf
+        self.layer_gain = 1.0
+        # The GUI sets this tuple atomically: volume, depth, period, output index, count.
+        self.mix = None
+        self.previous_volume = 1.0
+        self.previous_layer_gains = None
         self.lock = threading.Lock()
         self.done = threading.Event()
 
@@ -217,6 +228,9 @@ class Player:
         if buf is None:
             self.pos = None
             self.last_dac = None
+            self.previous_layer_gains = None
+            if self.mix is not None:
+                self.previous_volume = self.mix[0]
             return
         with self.lock:
             if self.last_dac is not None:
@@ -254,12 +268,44 @@ class Player:
             return
         s0, s1 = max(a, 0), min(b, len(buf))
         chunk = buf[s0:s1]
+        layer = self.layer
+        mix = self.mix
+        if layer is not None and s1 <= len(layer):
+            layer_gains = self.layer_gain
+            if mix is not None:
+                _, depth, period, index, count = mix
+                phase = 2 * np.pi * s1 / (self.fs * period)
+                if count == 1 and outdata.shape[1] >= 2:
+                    pan = depth * np.sin(phase)
+                    weights = np.sqrt([1.0 - pan, 1.0 + pan])
+                elif count > 1:
+                    weights = np.sqrt(1.0 + depth * np.cos(phase - 2 * np.pi * index / count))
+                else:
+                    weights = 1.0
+                target = np.broadcast_to(self.layer_gain * weights, (chunk.shape[1],))
+                previous = self.previous_layer_gains
+                if previous is None:
+                    previous = np.zeros_like(target)
+                layer_gains = np.linspace(previous, target, len(chunk), dtype=np.float32)
+                self.previous_layer_gains = target
+            chunk = np.clip(chunk + layer_gains * layer[s0:s1, None], -1.0, 1.0)
+        else:
+            self.previous_layer_gains = None
         if self.notch:                       # remove the pilot band
             if self.zi is None:
                 self.zi = np.zeros((NOTCH_SOS.shape[0], 2, chunk.shape[1]))
             chunk, self.zi = signal.sosfilt(NOTCH_SOS, chunk, axis=0, zi=self.zi)
         ramp = np.minimum(1.0, self.gain + np.arange(1, len(chunk) + 1) / (0.05 * self.fs))
         self.gain = float(ramp[-1])          # 50 ms fade-in
+        if mix is not None:
+            volume = mix[0]
+            if volume != self.previous_volume:
+                ramp *= np.linspace(self.previous_volume, volume, len(chunk))
+            elif volume != 1.0:
+                ramp *= volume
+            self.previous_volume = volume
+            if outdata.shape[1] == 1 and chunk.shape[1] > 1:
+                chunk = chunk.mean(axis=1, keepdims=True)
         ch = min(outdata.shape[1], chunk.shape[1])
         outdata[s0 - a: s1 - a, :ch] = (chunk * ramp[:, None])[:, :ch]
 
@@ -302,6 +348,7 @@ class Engine:
         self.n_in = 0
         self.adc_anchor = (0.0, 0)
         self.level = 0.0                # microphone RMS, smoothed
+        self.xruns = 0                  # stream warnings (overflow, underflow)
         self.player = Player(fs)
 
     def callback(self, indata, outdata, frames, adc_time, dac_time):
@@ -317,12 +364,13 @@ class Engine:
         idx = (start + np.arange(n)) % len(self.ring)
         return self.ring[idx].copy(), t_anchor + (start - f_anchor) / self.fs
 
-    def grab(self, seconds, stop=None):
+    def grab(self, seconds, stop=None, timeout=None):
         """Record new samples. Return (samples, ADC time of the first sample)."""
         n = int(seconds * self.fs)
         start = self.n_in
+        deadline = None if timeout is None else time.monotonic() + timeout
         while self.n_in < start + n:
-            if stop is not None and stop.is_set():
+            if (stop is not None and stop.is_set()) or (deadline is not None and time.monotonic() > deadline):
                 return None, None
             time.sleep(0.01)
         return self._slice(start, n)
@@ -336,7 +384,7 @@ class Engine:
         return self._slice(start, n)
 
 
-def measure_round_trip(eng, player=None):
+def measure_round_trip(eng, player=None, stop=None):
     """Play chirps on one speaker, record them. Return (latency error e in s, score).
 
     Duration 2.4 s. Valid for a latency error from -0.2 s to +0.9 s.
@@ -351,19 +399,25 @@ def measure_round_trip(eng, player=None):
     time.sleep(0.1)
     t0 = player.now + 0.3
     player.play(np.stack([seq, seq], axis=1), t0)
-    rec, t_rec = eng.grab(2.4)
+    rec, t_rec = eng.grab(2.4, stop, timeout=5.0)
     player.stop()
+    if rec is None:
+        return 0.0, 0.0
     c = np.abs(signal.correlate(rec, seq, mode="valid", method="fft"))
     i = int(np.argmax(c))
     score = c[i] / (np.sqrt(np.mean(c ** 2)) + 1e-12)
     return t_rec + i / eng.fs - t0, float(score)
 
 
-def calibrate(eng, player=None, runs=3):
+def calibrate(eng, player=None, runs=3, stop=None):
     """Measure the round-trip error. Return the median (s), or None."""
     vals = []
     for _ in range(runs):
-        e, score = measure_round_trip(eng, player)
+        if stop is not None and stop.is_set():
+            return None
+        e, score = measure_round_trip(eng, player, stop)
+        if stop is not None and stop.is_set():
+            return None
         print(f"  round-trip error {e * 1000:+7.2f} ms   score {score:.1f}")
         if score >= 10:
             vals.append(e)
@@ -393,10 +447,13 @@ class _quiet_stderr:
             os.close(self.null)
 
 
+_decode_lock = threading.Lock()               # stderr redirection is process-wide
+
+
 def read_audio(path):
     import soundfile as sf
     try:
-        with _quiet_stderr():
+        with _decode_lock, _quiet_stderr():
             return sf.read(path, dtype="float32", always_2d=True)
     except Exception:
         # libsndfile cannot read AAC/ALAC. macOS afconvert can.
@@ -417,24 +474,46 @@ def to_play(x, fs):
     return np.ascontiguousarray(x[:, :2])
 
 
+def cache_path(path, suffix):
+    folder = os.environ.get("MISYNC_CACHE_DIR")
+    if not folder:
+        return path + suffix
+    key = hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
+    return os.path.join(folder, key + suffix)
+
+
+def _read_cache_paths(path, suffix):
+    return dict.fromkeys([cache_path(path, suffix), path + suffix])
+
+
 def _fp_load(path):
     """Read the saved fingerprint of a music file. None if absent or stale."""
-    try:
-        st = os.stat(path)
-        with np.load(path + FP_SUFFIX) as z:
-            if (int(z["version"]) == FP_VERSION and int(z["size"]) == st.st_size
-                    and int(z["mtime_ns"]) == st.st_mtime_ns):
-                return z["F"].astype(np.float32), z["W"], float(z["dur"])
-    except Exception:
-        pass
+    for candidate in _read_cache_paths(path, FP_SUFFIX):
+        try:
+            st = os.stat(path)
+            with np.load(candidate) as z:
+                if (int(z["version"]) == FP_VERSION and int(z["size"]) == st.st_size
+                        and int(z["mtime_ns"]) == st.st_mtime_ns):
+                    return z["F"].astype(np.float32), z["W"], float(z["dur"])
+        except Exception:
+            pass
     return None
 
 
 def _fp_save(path, f, w, dur):
     try:
         st = os.stat(path)
-        np.savez_compressed(path + FP_SUFFIX, F=f.astype(np.float16), W=w, dur=dur,
-                            version=FP_VERSION, size=st.st_size, mtime_ns=st.st_mtime_ns)
+        target = cache_path(path, FP_SUFFIX)
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target) or ".", suffix=".npz",
+                                         delete=False) as tmp:
+            try:
+                np.savez_compressed(tmp, F=f.astype(np.float16), W=w, dur=dur,
+                                    version=FP_VERSION, size=st.st_size, mtime_ns=st.st_mtime_ns)
+                tmp.close()
+                os.replace(tmp.name, target)
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
         return True
     except Exception:
         return False
@@ -442,7 +521,7 @@ def _fp_save(path, f, w, dur):
 
 def make_entry(path, x=None, fs=None, keep_audio=True, name=None):
     """Library entry. path=None with x given makes an entry in memory only (tests)."""
-    ent = dict(path=path, name=name or os.path.basename(path or "track"),
+    ent = dict(path=path, name=name or os.path.basename(path or "track"), analysis=None, layer=None, beats=None,
                F=None, W=None, e2=None, lo=None, ref=None, audio=None, dur=0.0, note="")
     cached = _fp_load(path) if path else None
     if cached and x is None and not keep_audio:
@@ -468,16 +547,17 @@ def make_entry(path, x=None, fs=None, keep_audio=True, name=None):
     return ent
 
 
-def ensure(ent, audio=False):
+def ensure(ent, audio=False, reference=True):
     """Decode the file if the fine reference or the playback audio is missing."""
-    if ent["ref"] is not None and (ent["audio"] is not None or not audio):
+    if (not reference or ent["ref"] is not None) and (ent["audio"] is not None or not audio):
         return
     x, fs = read_audio(ent["path"])
-    if ent["ref"] is None:
+    if reference and ent["ref"] is None:
         ent["lo"] = mono_lo(x, fs)
         ent["ref"] = whiten(ent["lo"])
     if audio:
         ent["audio"] = to_play(x, fs)
+        ent["dur"] = len(x) / fs
 
 
 def load_library(path):
@@ -579,6 +659,8 @@ class Tracker:
         self.n_last = eng.n_in
         self.coast = 0.0
         self.good = self.updates = self.steps = 0
+        self.was_locked = False
+        self.big = []                   # large errors seen after LOCK
         self.stage = "PULL-IN"
 
     def due(self):
@@ -618,17 +700,32 @@ class Tracker:
             self.coast += dt                            # hold the frequency, no phase term
             self.good = 0
             self.stage = "LOST" if self.coast > TRK_LOST else "COAST"
+        elif abs(e) > TRK_STEP and self.was_locked:
+            # Sudden jump after LOCK. A dropped audio block gives a wrong value for 1 or 2
+            # updates, so wait. If 3 updates in a row agree within 1 ms, the jump is real
+            # (phone seek or latency change): step the playback, with no interruption.
+            self.big.append(e)
+            self.good = 0
+            self.stage = "HOLD"
+            if len(self.big) >= 3 and max(self.big[-3:]) - min(self.big[-3:]) < 0.001:
+                for p_ in self.outs:
+                    p_["player"].shift(float(np.mean(self.big[-3:])))
+                self.steps += 1
+                self.big = []
+                self.stage = "PULL-IN"
         elif abs(e) > TRK_STEP:
-            for p_ in self.outs:                        # large error: step, do not slew
+            for p_ in self.outs:                        # large error at the start: step, do not slew
                 p_["player"].shift(e)
             self.steps += 1
             self.coast, self.good, self.stage = 0.0, 0, "PULL-IN"
         else:
             self.coast = 0.0
+            self.big = []
             self.I = float(np.clip(self.I + ki * e * dt, -lim, lim))
             P = kp * e
             self.good = self.good + 1 if abs(e) < TRK_LOCK else 0
             self.stage = "LOCK" if self.good >= 3 else "PULL-IN"
+            self.was_locked = self.was_locked or self.stage == "LOCK"
         u = float(np.clip(P + self.I, -lim, lim))
         for p_ in self.outs:
             p_["player"].rate = u
@@ -645,7 +742,7 @@ def sync_loop(eng, get_lib, cfg, stop, resync, report):
     outs is a speaker: a dict with player, e (round-trip error, s) and trim (ms).
     report(state, info) gets the status.
     """
-    fails, n_clean = 0, eng.n_in        # n_clean: first sample with no Mac playback in it
+    fails, n_clean, recal = 0, eng.n_in, False   # n_clean: first sample with no Mac playback in it
     while not stop.is_set():
         report("listening", None)
         snip, t_a = eng.grab(cfg["listen"], stop)
@@ -686,30 +783,574 @@ def sync_loop(eng, get_lib, cfg, stop, resync, report):
                 if st["stage"] == "LOST":           # phone paused, stopped or changed
                     report("lost", None)
                     break
+                if st["stage"] == "JUMP":
+                    report("jump", st)
+                    recal = True
+                    break
         resync.clear()
         for o in outs:
             o["player"].stop()
         time.sleep(0.3)                             # let the Mac sound decay
+        if recal and cfg.get("recal") and not stop.is_set():
+            cfg["recal"]()
+        recal = False
         n_clean = eng.n_in
     for o in cfg["outs"]:
         o["player"].stop()
     report("idle", None)
 
 
-def play_loop(eng, ent, cfg, stop, report):
+def play_loop(eng, ent, cfg, stop, report, start_at=0.0):
     """Play one track from the start on all speakers. No phone is necessary."""
-    ensure(ent, audio=True)
+    ensure(ent, audio=True, reference=False)
     outs = list(cfg["outs"])
+    # Core Audio can return from start() before it gives us the first DAC timestamp.
+    deadline = time.monotonic() + 3.0
+    while eng.player.now == 0.0:
+        if stop.wait(0.01):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The output device did not start its audio clock.")
     # All speakers must be heard at the same time at the microphone.
     t_start = eng.player.now + 0.3 + max(0.0, max(o["e"] for o in outs))
     for o in outs:
-        o["player"].play(ent["audio"], t_start - o["e"] + (cfg["trim_ms"] + o["trim"]) / 1000)
-    report("playing", dict(name=ent["name"], pos=0.0, length=ent["dur"], tracking=False))
+        o["player"].play(ent["audio"], t_start - o["e"] + (cfg["trim_ms"] + o["trim"]) / 1000 - start_at)
+    report("playing", dict(name=ent["name"], pos=start_at, length=ent["dur"], tracking=False))
     while not (outs[0]["player"].done.is_set() or stop.is_set()):
         time.sleep(0.05)
     for o in outs:
         o["player"].stop()
     report("idle", None)
+
+
+# ------------------------------------------------------------ music analysis --
+OLLAMA = "http://localhost:11434"
+AUDIO_MODEL, TEXT_MODEL = "lfm3-audio", "ornith"
+AN_SUFFIX, AN_VERSION = ".misync.yaml", 2
+NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+_KS = {"major": [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+       "minor": [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]}
+Q_GENRE = ("Listen to this music clip. Name the genre, the mood and the tempo feel. "
+           "Answer in one short line.")
+Q_INSTR = "List every instrument or sound source you can hear in this music clip, separated by commas."
+
+
+def _ollama(path, body, timeout):
+    import urllib.request
+    req = urllib.request.Request(OLLAMA + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def music_facts(lo):
+    """Tempo, key and spectral balance by signal processing (5 minutes from the middle)."""
+    a = max(0, len(lo) // 2 - 150 * FS_LO)
+    x = lo[a: a + 300 * FS_LO]
+    # Tempo: autocorrelation of the spectral flux, 100 frames/s.
+    _, _, z = signal.stft(x, fs=FS_LO, nperseg=256, noverlap=176, boundary=None, padded=False)
+    mag = np.log1p(50 * np.abs(z) / (np.abs(z).mean() + 1e-12))
+    flux = np.maximum(np.diff(mag, axis=1), 0).sum(axis=0)
+    flux -= flux.mean()
+    ac = signal.correlate(flux, flux, mode="full", method="fft")[len(flux) - 1:]
+    lags = np.arange(25, min(151, len(ac)))                 # 240 to 40 beats/minute
+    prior = np.exp(-0.5 * (np.log2(60 / (lags * 0.01) / 120) / 0.7) ** 2)
+    k = int(lags[np.argmax(ac[lags] * prior)])
+    beat = k * 0.01
+    if 16 * k + 9 < len(ac):                                # refine on 16 beats
+        j = 16 * k - 8 + int(np.argmax(ac[16 * k - 8: 16 * k + 9]))
+        beat = j * 0.01 / 16
+    # Key: pitch-class energy against the Krumhansl key profiles.
+    f, _, z = signal.stft(x, fs=FS_LO, nperseg=4096, noverlap=2048, boundary=None, padded=False)
+    p = (np.abs(z) ** 2).sum(axis=1)
+    sel = (f >= 65) & (f <= 2000)
+    pc = np.round(12 * np.log2(f[sel] / 261.626)).astype(int) % 12
+    chroma = np.bincount(pc, weights=np.sqrt(p[sel]), minlength=12)
+    scores = sorted(((float(np.corrcoef(np.roll(prof, t), chroma)[0, 1]), f"{NOTES[t]} {mode}")
+                     for mode, prof in _KS.items() for t in range(12)), reverse=True)
+    band = lambda lo_f, hi_f: float(p[(f >= lo_f) & (f < hi_f)].sum())
+    tot = band(60, 4000) + 1e-30
+    return dict(tempo_bpm=round(60 / beat, 1), beat_s=round(beat, 4), key=scores[0][1],
+                key_alternative=scores[1][1], key_margin=round(scores[0][0] - scores[1][0], 3),
+                balance_pct=dict(low_60_250=round(100 * band(60, 250) / tot),
+                                 mid_250_1000=round(100 * band(250, 1000) / tot),
+                                 high_1000_4000=round(100 * band(1000, 4000) / tot)))
+
+
+def listen_clips(audio, n_clips=5, seconds=20):
+    """Send clips of the file to the audio model. Return a list of dict(at_s, heard)."""
+    import base64
+    import io
+    import soundfile as sf
+    out = []
+    dur = len(audio) / FS
+    for frac in np.linspace(0.1, 0.9, n_clips):
+        at = max(0.0, min(frac * dur, dur - seconds))
+        seg = audio[int(at * FS): int((at + seconds) * FS)].mean(axis=1)
+        y = signal.resample_poly(seg, 1, 3)                # 16 kHz
+        buf = io.BytesIO()
+        sf.write(buf, (0.8 * y / (np.abs(y).max() + 1e-9)).astype(np.float32), 16000, format="WAV", subtype="PCM_16")
+        b64 = base64.b64encode(buf.getvalue()).decode()
+        heard = []
+        for q in (Q_GENRE, Q_INSTR):
+            r = _ollama("/v1/chat/completions", {
+                "model": AUDIO_MODEL, "temperature": 0.2,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": q},
+                    {"type": "input_audio", "input_audio": {"data": b64, "format": "wav"}}]}]}, 120)
+            if r.get("usage", {}).get("prompt_tokens", 0) < 100:
+                raise RuntimeError("the audio model did not receive the audio")
+            heard.append(" ".join(r["choices"][0]["message"]["content"].split())[:300])
+        out.append(dict(at_s=round(float(at)), genre_mood=heard[0], instruments=heard[1]))
+    return out
+
+
+def producer_plan(name, facts, clips):
+    """Ask the text model for genre, instruments and extra layers. Return a dict."""
+    prompt = (
+        f"Track: {name}\n"
+        f"Measured: tempo {facts['tempo_bpm']} BPM, key {facts['key']} (alternative {facts['key_alternative']}), "
+        f"energy low/mid/high {facts['balance_pct']}\n"
+        "An audio model listened to clips of the track:\n"
+        + "\n".join(f"- at {c['at_s']} s: {c['genre_mood']} | instruments: {c['instruments']}" for c in clips)
+        + "\n\nThe audio model is small and makes errors. Use the majority of the clips.\n"
+        "Return one JSON object with these keys:\n"
+        '  "genre": string, "subgenre": string, "mood": string,\n'
+        '  "instruments": array of 3 to 6 strings (what the track already contains),\n'
+        '  "add": array of 3 to 5 objects {"name": string, "role": string, "why": string}\n'
+        "The add list is extra instruments to play together with the track, to help the listener to stay in a "
+        "state of focus (flow). Choose only from this list, and use the exact name: "
+        + ", ".join(f"{k} ({v[0]})" for k, v in INSTRUMENTS.items())
+        + ". Do not choose an instrument that the track already contains. Give a reason from the measured "
+        "data or from what the audio model heard. Keep each string shorter than 80 characters.")
+    r = _ollama("/api/chat", {"model": TEXT_MODEL, "stream": False, "think": False, "format": "json",
+                              "options": {"temperature": 0.3},
+                              "messages": [{"role": "system", "content": "You are a music producer. Answer with one JSON object only."},
+                                           {"role": "user", "content": prompt}]}, 300)
+    text = r["message"]["content"]
+    d = json.loads(text[text.index("{"): text.rindex("}") + 1])
+    s = lambda v: " ".join(str(v).split())[:80]
+    return dict(genre=s(d.get("genre", "")), subgenre=s(d.get("subgenre", "")), mood=s(d.get("mood", "")),
+                instruments=[s(i) for i in list(d.get("instruments", []))[:6]],
+                add=[dict(name=s(a.get("name", "")).lower(), role=s(a.get("role", "")), why=s(a.get("why", "")))
+                     for a in list(d.get("add", []))[:5]
+                     if isinstance(a, dict) and s(a.get("name", "")).lower() in INSTRUMENTS])
+
+
+def analysis_load(path):
+    for candidate in _read_cache_paths(path, AN_SUFFIX):
+        try:
+            import yaml
+            st = os.stat(path)
+            with open(candidate) as f:
+                d = yaml.safe_load(f)
+            if (d["version"] == AN_VERSION and d["size"] == st.st_size and d["mtime_ns"] == st.st_mtime_ns
+                    and not d.get("notes")):          # an incomplete analysis is run again
+                return d
+        except Exception:
+            pass
+    return None
+
+
+def analyse(ent, force=False, say=print):
+    """Analyse one track (signal processing + audio model + text model). Saved beside the music file."""
+    if ent["path"] and not force:
+        d = analysis_load(ent["path"])
+        if d:
+            return d
+    ensure(ent, audio=True)
+    d = dict(file=ent["name"], version=AN_VERSION, analysed=time.strftime("%Y-%m-%d %H:%M"),
+             duration_s=round(ent["dur"], 1), facts=music_facts(ent["lo"]),
+             models=dict(audio=AUDIO_MODEL, text=TEXT_MODEL), listening=[], notes=[],
+             genre="", subgenre="", mood="", instruments=[], add=[])
+    try:
+        d["listening"] = listen_clips(ent["audio"])
+    except Exception as err:
+        d["notes"].append(f"audio model {AUDIO_MODEL} failed: {str(err)[:120]}")
+    if d["listening"]:
+        try:
+            d.update(producer_plan(ent["name"], d["facts"], d["listening"]))
+        except Exception as err:
+            d["notes"].append(f"text model {TEXT_MODEL} failed: {str(err)[:120]}")
+    if ent["path"]:
+        try:
+            import yaml
+            st = os.stat(ent["path"])
+            d["size"], d["mtime_ns"] = st.st_size, st.st_mtime_ns
+            with open(cache_path(ent["path"], AN_SUFFIX), "w") as f:
+                f.write("# misync music analysis. Tempo and key are measured. Genre, instruments and the\n"
+                        "# add list are the opinion of two local models and can be wrong.\n")
+                yaml.safe_dump(d, f, sort_keys=False, allow_unicode=True, width=120)
+        except Exception as err:
+            d["notes"].append(f"analysis file not saved: {str(err)[:80]}")
+    return d
+
+
+def analysis_line(d):
+    """One status line for an analysis."""
+    f = d["facts"]
+    head = " / ".join(x for x in (d["genre"], d["subgenre"]) if x) or "genre not known"
+    parts = [f"♪ {head}", f"{f['tempo_bpm']:.0f} BPM", f["key"]]
+    if d["mood"]:
+        parts.append(d["mood"])
+    line = " · ".join(parts)
+    if d["instruments"]:
+        line += " | has: " + ", ".join(d["instruments"])
+    if d["add"]:
+        line += " | suggested: " + ", ".join(a["name"] for a in d["add"])
+    return line
+
+
+# ------------------------------------------------------------ extra layers --
+INSTRUMENTS = {   # name: (description, default level)
+    "trumpet": ("trumpets, one slow phrase in each 8 bars", 0.4),
+    "sax":     ("alto sax, one slow phrase in each 8 bars", 0.45),
+    "horn":    ("french horns, one long low phrase in each 8 bars", 0.45),
+    "flute":   ("flute, one high phrase in each 8 bars", 0.4),
+    "strings": ("string ensemble, sustained chord", 0.4),
+    "guitar":  ("acoustic guitar, two quiet notes in each second bar", 0.5),
+    "claves":  ("wood sticks, two soft hits in each 4 bars", 0.4),
+    "snare":   ("soft snare on beat 4", 0.35),
+    "shaker":  ("quiet shaker on each half beat", 0.35),
+    "pad":     ("soft sustained chord (synthesised)", 0.5),
+    "sub":     ("low drone on the key note (synthesised)", 0.5),
+    "arp":     ("quiet arpeggio, last 4 bars of each 16 (synthesised)", 0.4),
+    "vinyl":   ("record crackle and hiss (synthesised)", 0.4),
+    "monks":   ("distant male choir, long notes (synthesised, no choir recording on this Mac)", 0.6),
+}
+# Recorded samples that GarageBand and Logic install on the Mac. If a file is not
+# there, the instrument is synthesised.
+_GB = "/Library/Application Support/GarageBand/Instrument Library/Sampler/Sampler Files"
+_LG = "/Library/Application Support/Logic"
+SAMPLES = {   # name: (file pattern, kind). notes = one file for each note, sliced = one file with many notes
+    "trumpet": (_GB + "/Trumpets/Trumpets_nA_sus_mf/*.wav", "notes"),
+    "sax":     (_GB + "/Alto Sax/*", "notes"),
+    "horn":    (_GB + "/French Horns/French Horns_nA_sus_mf/*.wav", "notes"),
+    "flute":   (_GB + "/Flute Solo/Flute_LV_na_sus_mf/*.wav", "notes"),
+    "strings": (_GB + "/String Ensemble/*n7a*.wav", "notes"),
+    "guitar":  (_LG + "/EXS Factory Samples/07 Guitars/02 Acoustic Guitars/Acoustic Guitar_consolidated.caf", "sliced"),
+    "snare":   (_LG + "/Ultrabeat Samples/Drum Machine Designer/Deep Tech GB/Snare_1_DeepTech_GB.aif", "shot"),
+    "shaker":  (_LG + "/Ultrabeat Samples/Drum Machine Designer/Deep Tech GB/Shaker_1_DeepTech_GB.aif", "shot"),
+    "claves":  (_LG + "/Ultrabeat Samples/Drum Machine Designer/Crate Digger GB/Clave_CrateDigger_GB.aif", "shot"),
+}
+_bank = {}                # name -> list of (midi note, mono float32 at FS), or None if there are no samples
+
+
+def _f0(y, fs, lowest=45.0):
+    """Pitch of a recorded note, Hz (autocorrelation of 0.5 s after the attack)."""
+    a = int(0.35 * fs)
+    x = y[a: a + int(0.5 * fs)] if len(y) > a + int(0.3 * fs) else y
+    x = x - x.mean()
+    ac = signal.correlate(x, x, mode="full", method="fft")[len(x) - 1:]
+    lo, hi = int(fs / 2000), min(int(fs / lowest), len(ac) - 2)
+    seg = ac[lo:hi]
+    pk, _ = signal.find_peaks(seg, height=0.8 * seg.max())
+    k = lo + (int(pk[0]) if len(pk) else int(np.argmax(seg)))
+    a_, b_, c_ = ac[k - 1], ac[k], ac[k + 1]
+    return fs / (k + (0.5 * (a_ - c_) / (a_ - 2 * b_ + c_) if a_ - 2 * b_ + c_ < 0 else 0.0))
+
+
+def _trim(y, fs):
+    """Remove the silence before the attack, so that the note starts on the beat."""
+    k = np.nonzero(np.abs(y) > 0.03 * np.abs(y).max())[0]
+    return y[max(0, int(k[0]) - int(0.003 * fs)):] if len(k) else y
+
+
+def sample_bank(instr):
+    """Load the recorded samples of one instrument. Return a list of (midi, samples) or None."""
+    if instr in _bank:
+        return _bank[instr]
+    bank = None
+    if instr in SAMPLES:
+        import glob
+        import soundfile as sf
+        pattern, kind = SAMPLES[instr]
+        files = sorted(glob.glob(pattern))
+        try:
+            notes = []
+            for p in files:
+                y, fs = sf.read(p, dtype="float32", always_2d=True)
+                y = y.mean(axis=1)
+                if kind == "sliced":                         # find each recorded note in one long file
+                    hop = fs // 100
+                    env = np.sqrt(np.maximum(signal.fftconvolve(y ** 2, np.ones(hop) / hop, mode="same")[::hop], 0))
+                    db = 20 * np.log10(env + 1e-6)
+                    on = np.nonzero((db[1:] - db[:-1] > 12) & (db[1:] > -35))[0]
+                    on = on[np.insert(np.diff(on) > 20, 0, True)]
+                    for i, o in enumerate(on):
+                        end = min(on[i + 1] - 5 if i + 1 < len(on) else len(db), o + 600)
+                        seg = y[max(0, o * hop - int(0.015 * fs)): end * hop]
+                        if len(seg) > fs and np.abs(seg).max() > 0.3:
+                            notes.append((seg, fs, 75.0))
+                else:
+                    notes.append((y, fs, 45.0))
+            out = {}
+            for y, fs, lowest in notes:
+                y = _trim(y, fs)
+                g = gcd(FS, fs)
+                y = signal.resample_poly(y, FS // g, fs // g).astype(np.float32) if fs != FS else y
+                midi = 0.0 if kind == "shot" else 69 + 12 * np.log2(_f0(y, FS, lowest) / 440)
+                if kind == "shot" or 28 <= midi <= 100:
+                    out.setdefault(int(round(midi)), (float(midi), y / (np.abs(y).max() + 1e-9)))   # first = softest
+            bank = [out[k] for k in sorted(out)] or None
+        except Exception:
+            bank = None
+    _bank[instr] = bank
+    return bank
+
+
+def _sample_note(instr, freq, dur, fs=FS):
+    """One note from the recorded samples (nearest sample, shifted to the pitch). None if no samples."""
+    bank = sample_bank(instr)
+    if not bank:
+        return None
+    if SAMPLES[instr][1] == "shot":
+        return bank[0][1]
+    midi = 69 + 12 * np.log2(freq / 440)
+    lo, hi = bank[0][0] - 2, bank[-1][0] + 2
+    while midi < lo:                                         # stay in the range of the instrument
+        midi += 12
+    while midi > hi:
+        midi -= 12
+    m_s, y = min(bank, key=lambda b: abs(b[0] - midi))
+    ratio = 2 ** ((midi - m_s) / 12)
+    n = int(min(dur * fs, (len(y) - 2) / ratio))
+    out = np.interp(np.arange(n) * ratio, np.arange(len(y)), y)
+    release = 0.5 if instr in ("strings", "horn") else 0.25
+    return out * _env(n, 0.03 if instr in ("strings", "horn", "flute") else 0.004, release)
+
+
+LAYER_SCALE = 0.11        # full-scale level of one instrument at level 1.0 (the track is near 1.0)
+_ONSET_BIAS = 0.011       # s, measured delay of the onset detector (see selftest)
+
+
+def beat_grid(lo, beat_s):
+    """Beat times of a track. Return (times_s, index, period_s). index % 4 == 0 is beat 1 of a bar."""
+    hop = 40
+    fr = FS_LO / hop                                     # 200 frames/s
+    f, _, z = signal.stft(lo, fs=FS_LO, nperseg=256, noverlap=256 - hop, boundary=None, padded=False)
+    mag = np.log1p(50 * np.abs(z) / (np.abs(z).mean() + 1e-12)).astype(np.float32)
+    d = np.maximum(np.diff(mag, axis=1), 0)
+    flux, hi, low = d.sum(axis=0), d[f >= 1500].sum(axis=0), mag[f < 200, 1:].sum(axis=0)
+    t = (np.arange(len(flux)) + 1) / fr - _ONSET_BIAS + 256 / FS_LO
+    # Period: the value that gives the sharpest phase histogram over the track.
+    best = (0.0, beat_s)
+    for p in beat_s * (1 + np.linspace(-0.004, 0.004, 201)):
+        nb = int(round(p * fr))
+        h = np.bincount(((t % p) / p * nb).astype(int) % nb, weights=flux, minlength=nb)
+        if h.max() / h.mean() > best[0]:
+            best = (h.max() / h.mean(), p)
+    p = best[1]
+    nb = int(round(p * fr))
+    # Phase in 32 s windows (16 s step), followed from window to window.
+    times, prev = [], None
+    step, dur = 16.0, len(lo) / FS_LO
+    for a in np.arange(0, dur, step):
+        sel = (t >= a - 8) & (t < a + step + 8)
+        h = np.bincount(((t[sel] % p) / p * nb).astype(int) % nb, weights=flux[sel], minlength=nb)
+        h = np.convolve(np.concatenate((h[-2:], h, h[:2])), np.ones(3) / 3, mode="same")[2:-2]
+        phi = (int(np.argmax(h)) + 0.5) / nb * p
+        if prev is not None:
+            phi += p * round((prev - phi) / p)           # continuous phase
+        prev = phi
+        n0 = int(np.ceil((a - phi) / p))
+        k = np.arange(n0, n0 + int(step / p) + 2)
+        bt = phi + k * p
+        times.extend(bt[(bt >= a) & (bt < min(a + step, dur))])
+    times = np.array(times)
+    idx = np.round((times - times[0]) / p).astype(int)
+    # Bar phase: the track's own snare or clap (high-band onsets) is on beats 2 and 4.
+    def at(env, tt):
+        return env[np.clip(np.round((tt + _ONSET_BIAS - 256 / FS_LO) * fr).astype(int), 0, len(env) - 1)]
+    odd = at(hi, times[idx % 2 == 1]).mean() > at(hi, times[idx % 2 == 0]).mean()
+    off = 0 if odd else 1                                # shift so that odd index = beats 2 and 4
+    cand = [(at(low, times[(idx + off + s) % 4 == 0]).mean(), s) for s in (0, 2)]
+    return times, idx + off + max(cand)[1], float(p)
+
+
+def _env(n, attack, release, fs=FS):
+    e = np.ones(n)
+    a, r = min(int(attack * fs), n // 2), min(int(release * fs), n // 2)
+    if a:
+        e[:a] = np.linspace(0, 1, a)
+    if r:
+        e[-r:] *= np.linspace(1, 0, r)
+    return e
+
+
+_note_cache = {}
+
+
+def _note(instr, freq, dur, fs=FS):
+    """One note of one instrument, mono float32."""
+    key = (instr, round(freq, 1), round(dur, 3))
+    if key in _note_cache:
+        return _note_cache[key]
+    rng = np.random.default_rng(abs(hash(key)) % (1 << 32))
+    recorded = _sample_note(instr, freq, dur) if instr in SAMPLES else None
+    if recorded is None and instr in ("horn", "flute", "strings"):       # no samples: nearest synthesised sound
+        return _note({"horn": "trumpet", "flute": "arp", "strings": "pad"}[instr], freq, dur)
+    n = int(dur * fs)
+    t = np.arange(n) / fs
+    if recorded is not None:
+        y = recorded
+    elif instr == "trumpet":                               # FM brass: brightness follows the envelope
+        e = _env(n, 0.09, 0.25) * (0.75 + 0.25 * np.sin(np.pi * np.minimum(t / dur, 1)))    # swell
+        vib = 1 + 0.003 * np.sin(2 * np.pi * 5.2 * t) * np.clip((t - 0.4) / 0.5, 0, 1)
+        ph = 2 * np.pi * freq * np.cumsum(vib) / fs
+        y = e * np.sin(ph + (0.4 + 1.6 * e) * np.sin(ph))                                   # low index = muted
+    elif instr == "sax":                                 # reed harmonics through two formants + breath
+        e = _env(n, 0.12, 0.3)
+        vib = 1 + 0.004 * np.sin(2 * np.pi * 5 * t) * np.clip((t - 0.2) / 0.3, 0, 1)
+        ph = 2 * np.pi * freq * np.cumsum(vib) / fs
+        y = np.zeros(n)
+        for h in range(1, 19):
+            fh = freq * h
+            if fh > 7000:
+                break
+            g = (1 / h ** 0.9) * (0.25 + np.exp(-0.5 * ((fh - 650) / 300) ** 2) + 0.6 * np.exp(-0.5 * ((fh - 1750) / 450) ** 2))
+            y += g * np.sin(h * ph + rng.uniform(0, 6.28))
+        breath = signal.sosfilt(signal.butter(2, [800, 5000], btype="band", fs=fs, output="sos"), rng.standard_normal(n))
+        y = e * (y + 0.05 * breath * np.abs(y).max())
+    elif instr == "guitar":                              # plucked string: partials with faster decay when higher
+        y = np.zeros(n)
+        for h in range(1, 15):
+            if freq * h > 6000:
+                break
+            y += np.sin(np.pi * h * 0.2) / h * np.exp(-t * (6 + 5 * h)) * np.sin(2 * np.pi * freq * h * t)
+        y *= _env(n, 0.002, 0.01)
+    elif instr == "arp":
+        y = _env(n, 0.005, 0.05) * np.exp(-t * 7) * (np.sin(2 * np.pi * freq * t) + 0.3 * np.sin(4 * np.pi * freq * t))
+    elif instr == "pad":
+        y = sum(np.sin(2 * np.pi * freq * dt * t + rng.uniform(0, 6.28)) + 0.3 * np.sin(4 * np.pi * freq * dt * t)
+                for dt in (0.996, 1.0, 1.004)) * _env(n, 0.8, 1.0)
+    elif instr == "sub":
+        y = np.sin(2 * np.pi * freq * t) * (0.85 + 0.15 * np.sin(2 * np.pi * 0.25 * t)) * _env(n, 0.5, 0.5)
+    elif instr == "monks":                               # 5 male voices, vowel formants, 2.5 s reverberation
+        y = np.zeros(n)
+        for _ in range(5):
+            det = 2 ** (rng.uniform(-8, 8) / 1200)
+            vib = 1 + 0.004 * np.sin(2 * np.pi * rng.uniform(4.5, 5.5) * t + rng.uniform(0, 6.28))
+            ph = 2 * np.pi * freq * det * np.cumsum(vib) / fs
+            for h in range(1, 40):
+                fh = freq * h
+                if fh > 3800:
+                    break
+                g = (1 / h ** 1.2) * (0.05 + np.exp(-0.5 * ((fh - 520) / 110) ** 2) + 0.5 * np.exp(-0.5 * ((fh - 950) / 130) ** 2)
+                                     + 0.25 * np.exp(-0.5 * ((fh - 3000) / 250) ** 2))
+                y += g * np.sin(h * ph + rng.uniform(0, 6.28))
+        y *= _env(n, 0.35, 0.5)
+        tr = np.arange(int(2.5 * fs)) / fs
+        ir = signal.sosfilt(signal.butter(2, 3500, btype="low", fs=fs, output="sos"), rng.standard_normal(len(tr))) * np.exp(-tr / 0.55)
+        wet = signal.fftconvolve(y, ir)
+        y = np.concatenate((y, np.zeros(len(ir) - 1))) / (np.abs(y).max() + 1e-9) + 1.2 * wet / (np.abs(wet).max() + 1e-9)
+    elif instr == "claves":                              # outside the 2.0-2.8 kHz pilot band
+        y = (np.sin(2 * np.pi * 1250 * t) + 0.5 * np.sin(2 * np.pi * 3300 * t)) * np.exp(-t * 45) * _env(n, 0.001, 0.005)
+    elif instr == "snare":
+        noise = signal.sosfilt(signal.butter(2, [900, 9000], btype="band", fs=fs, output="sos"), rng.standard_normal(n))
+        y = 0.25 * np.sin(2 * np.pi * 185 * t) * np.exp(-t * 30) + noise * np.exp(-t * 16)
+        y *= _env(n, 0.012, 0.02)                           # slow attack = brush
+    elif instr == "shaker":
+        noise = signal.sosfilt(signal.butter(2, 5000, btype="high", fs=fs, output="sos"), rng.standard_normal(n))
+        y = noise * np.sin(np.pi * np.minimum(t / dur, 1)) ** 2
+    else:
+        y = np.zeros(n)
+    if instr in ("trumpet", "sax", "horn", "flute", "strings", "guitar", "arp", "claves", "snare"):
+        if recorded is None and instr in ("trumpet", "sax", "arp", "guitar"):     # dark tone for synthesised notes
+            y = signal.sosfilt(signal.butter(2, 1800 if instr != "guitar" else 2500, btype="low", fs=fs, output="sos"), y)
+        tr = np.arange(int(1.6 * fs)) / fs                   # room: the instrument sounds distant
+        ir = signal.sosfilt(signal.butter(2, 3000, btype="low", fs=fs, output="sos"), rng.standard_normal(len(tr))) * np.exp(-tr / 0.35)
+        wet = signal.fftconvolve(y, ir)
+        y = np.concatenate((y, np.zeros(len(ir) - 1))) / (np.abs(y).max() + 1e-9) + (0.45 if recorded is not None else 0.9) * wet / (np.abs(wet).max() + 1e-9)
+    y = (y / (np.abs(y).max() + 1e-9)).astype(np.float32)
+    if len(_note_cache) < 400:
+        _note_cache[key] = y
+    return y
+
+
+def _scale(key):
+    """Five safe notes (pentatonic) of a key as semitones above C, and the root."""
+    name, mode = key.split()
+    root = NOTES.index(name)
+    steps = [0, 3, 5, 7, 10] if mode == "minor" else [0, 2, 4, 7, 9]
+    return root, steps
+
+
+def render_layers(n_samples, beats, key, selection, levels, fs=FS):
+    """Mix the selected instruments on the beat grid of the track. Return mono float32."""
+    times, idx, period = beats
+    out = np.zeros(n_samples, np.float32)
+    root, steps = _scale(key)
+
+    def hz(degree, octave):                              # scale degree -> frequency
+        semis = root + steps[degree % 5] + 12 * (degree // 5)
+        return 261.626 * 2 ** (semis / 12 + octave - 4)
+
+    def put(instr, t0, freq, beats_long, vel=1.0):
+        y = _note(instr, freq, max(0.03, beats_long * period))
+        a = int(t0 * fs)
+        if 0 <= a < n_samples:
+            b = min(n_samples, a + len(y))
+            out[a:b] += lvl * vel * y[: b - a]
+
+    # Slow phrases on chord notes (degrees of the 5-note scale: 0 root, 1 third, 3 fifth, 4 seventh).
+    # Each entry: (start beat, degree, length in beats). A phrase covers 2 bars.
+    phrases = [[(0, 3, 3.0), (4, 1, 2.0), (6.5, 0, 3.5)], [(1, 0, 2.5), (4, 1, 3.0), (7.5, 3, 3.0)],
+               [(0, 4, 2.0), (2.5, 3, 4.0), (7, 1, 3.0)], [(2, 1, 4.0), (6, 0, 4.0)], [(0, 0, 6.0), (6.5, 3, 3.0)]]
+    for instr in selection:
+        lvl = LAYER_SCALE * levels.get(instr, INSTRUMENTS[instr][1])
+        if instr == "vinyl":
+            rng = np.random.default_rng(7)
+            hiss = signal.sosfilt(signal.butter(1, 3000, btype="high", fs=fs, output="sos"), rng.standard_normal(n_samples))
+            clicks = np.zeros(n_samples)
+            k = rng.integers(0, n_samples, n_samples // (fs // 3))
+            clicks[k] = rng.uniform(-1, 1, len(k))
+            out += (lvl * (0.03 * hiss + 0.5 * np.convolve(clicks, np.hanning(24), mode="same"))).astype(np.float32)
+            continue
+        human = np.random.default_rng(abs(hash(instr)) % (1 << 32))
+        for t0, i in zip(times, idx):
+            bar, beat = i // 4, i % 4
+            rng = np.random.default_rng((abs(hash(instr)) + bar // 8) % (1 << 32))
+            at = lambda b_: t0 + b_ * period + human.normal(0, 0.004)     # small timing variation
+            v = human.uniform(0.7, 1.0)                                    # small level variation
+            if instr == "snare" and beat == 3:
+                put(instr, at(0), 0, 0.5, v)
+            elif instr == "claves" and (bar % 4, beat) in ((1, 2), (3, 3)):
+                put(instr, at(0.5 if bar % 4 == 3 else 0), 0, 0.25, v)
+            elif instr == "shaker":
+                put(instr, at(0), 0, 0.12, 0.45 * v)
+                put(instr, at(0.5), 0, 0.12, 0.9 * v)
+            elif instr == "guitar" and bar % 2 == 1 and beat == 2:
+                put(instr, at(0.5), hz((0, 1, 3)[bar // 2 % 3], 3), 3.0, 0.9 * v)
+                put(instr, at(1.5), hz((3, 0, 1)[bar // 2 % 3], 3), 4.0, 0.7 * v)
+            elif instr == "arp" and bar % 16 >= 12:
+                ramp = 0.4 + 0.6 * ((bar % 16 - 12) * 4 + beat) / 16      # comes in slowly
+                for b_ in (0, 0.5):
+                    put(instr, at(b_), hz([0, 1, 3, 5, 3, 1, 4, 3][int(2 * (beat + b_))] + 5, 3), 0.9, ramp * v)
+            elif instr == "pad" and beat == 0 and bar % 2 == 0:
+                for deg in (0, 1, 3):
+                    put(instr, t0, hz(deg, 3), 8.4, 0.5)
+            elif instr == "sub" and beat == 0 and bar % 2 == 0:
+                put(instr, t0, hz(0, 2), 8.2, 1.0)
+            elif instr == "monks" and beat == 0 and bar % 4 == 0:
+                deg = [0, 0, 1, 0, 3, 1, 0, 0][(bar // 4) % 8]             # one note for each 4 bars
+                put(instr, t0, hz(0, 2), 16.0, 0.6)
+                put(instr, t0, hz(deg, 3), 16.0, 0.9)
+            elif instr == "strings" and beat == 0 and bar % 2 == 0:
+                for deg in (0, 1, 3):
+                    put(instr, t0, hz(deg, 3), 8.6, 0.6)
+            elif instr == "horn" and beat == 0 and bar % 8 == 4:
+                for b_, deg, ln in phrases[rng.integers(len(phrases))]:
+                    put(instr, at(b_), hz(deg, 3), ln + 1.0, v)
+            elif instr == "flute" and beat == 0 and bar % 8 == 0:
+                for b_, deg, ln in phrases[rng.integers(len(phrases))]:
+                    put(instr, at(b_), hz(deg + 5, 4), ln, v)
+            elif instr == "trumpet" and beat == 0 and bar % 8 == 6:
+                for b_, deg, ln in phrases[rng.integers(len(phrases))]:
+                    put(instr, at(b_), hz(deg, 4), ln, v)
+            elif instr == "sax" and beat == 0 and bar % 8 == 2:
+                for b_, deg, ln in phrases[rng.integers(len(phrases))]:
+                    put(instr, at(b_), hz(deg, 3), ln, v)
+    return out
 
 
 # --------------------------------------------------------------- real audio --
@@ -720,6 +1361,8 @@ def open_stream(eng, in_dev, out_dev):
     def cb(indata, outdata, frames, t, status):
         adc = t.inputBufferAdcTime or t.currentTime
         dac = t.outputBufferDacTime or t.currentTime
+        if status:
+            eng.xruns += 1
         eng.callback(indata, outdata, frames, adc, dac)
 
     i_info, o_info = sd.query_devices(in_dev, "input"), sd.query_devices(out_dev, "output")
@@ -748,7 +1391,8 @@ def load_settings():
     data = {}
     try:
         import yaml
-        with open(SETTINGS_FILE) as f:
+        path = SETTINGS_FILE if os.path.exists(SETTINGS_FILE) else LEGACY_SETTINGS_FILE
+        with open(path) as f:
             data = yaml.safe_load(f) or {}
     except FileNotFoundError:
         pass
@@ -763,14 +1407,18 @@ def load_settings():
     return data
 
 
+_settings_lock = threading.Lock()
+
+
 def save_settings(data):
     try:
         import yaml
         tmp = SETTINGS_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write("# misync settings. The program writes this file after each change.\n")
-            yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
-        os.replace(tmp, SETTINGS_FILE)
+        with _settings_lock:
+            with open(tmp, "w") as f:
+                f.write("# misync settings. The program writes this file after each change.\n")
+                yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
+            os.replace(tmp, SETTINGS_FILE)
     except Exception as err:
         print(f"settings.yaml was not saved: {err}")
 
@@ -792,6 +1440,13 @@ HELP = """Commands (a leading / or \\ is accepted, and a unique prefix, e.g. /ca
   /load <path>     index a music file or folder, then start to listen
   /play [track]    play a loaded track now on all speakers, no phone necessary
   /tracks          show the loaded tracks
+  /analysis        show genre, instruments and the layers to add (from <music>.misync.yaml)
+  /analyze         run the music analysis again (lfm3-audio + ornith)
+  /instruments     list the instruments that misync can add, with on/off and level
+  /add <names>     add instruments, by name or number: /add trumpet sax 5, /add suggested
+  /remove <names>  remove instruments: /remove guitar, /remove all
+  /level <i> <v>   level of one instrument, 0 to 3
+  /layers <v>      overall level of the added instruments, 0 to 3
   /sync            start to listen for the phone, then play with the phone
   /resync          stop the Mac playback and acquire again
   /stop            stop the playback and stop listening
@@ -800,6 +1455,7 @@ HELP = """Commands (a leading / or \\ is accepted, and a unique prefix, e.g. /ca
   /loop            show the loop under the hood: stages, gains, delay, error terms
   /monitor on|off  print one line for each loop update (1 per second)
   /calibrate       measure the round-trip latency error, 3 runs for each speaker
+  /autocal on|off  3 calibration chirps at the start of misync (default on). No chirps after the start
   /trim <ms> [k]   set the trim. Positive = the Mac plays later. k = one speaker
   /nudge <ms> [k]  change the trim by this amount, e.g. /nudge -2
   /listen <s>      set the snippet length (default 4 s)
@@ -813,10 +1469,11 @@ Display while the Mac plays with the phone:
   error  -2 ms |-----o-----| +2 ms   phone time minus Mac time. o in the centre = synchronised
   P, I, f          proportional term, integral term and rate command, ppm of Mac speed
   q                detector quality (peak / median). The loop coasts if q < 25
+  HOLD             error step > 3 ms after LOCK: the loop waits 3 updates, then steps the playback
   match            detector output from -5 ms to +5 ms. One narrow peak = good match
   mic / file       level in 8 bands, 200-3800 Hz: what the microphone hears, and the file"""
-COMMANDS = ["/load", "/play", "/tracks", "/sync", "/resync", "/stop", "/track", "/gain", "/loop",
-            "/monitor", "/calibrate", "/trim", "/nudge", "/listen", "/devices", "/input",
+COMMANDS = ["/load", "/play", "/tracks", "/analysis", "/analyze", "/instruments", "/add", "/remove", "/level", "/layers", "/sync", "/resync", "/stop", "/track", "/gain", "/loop",
+            "/monitor", "/calibrate", "/autocal", "/trim", "/nudge", "/listen", "/devices", "/input",
             "/output", "/status", "/selftest", "/help", "/quit"]
 
 
@@ -840,20 +1497,22 @@ def _meter(e_ms, span=2.0, width=41):
 class App:
     def __init__(self, args):
         st = load_settings()
+        self.gui_mixer = dict(st.get("gui_mixer") or {})
         self.outs = []                  # speakers: dicts with name, key, player, e, cal, trim
         self.cfg = {"trim_ms": float(st.get("trim_ms", 0.0)) if args.trim_ms is None else args.trim_ms,
                     "listen": float(st.get("listen_s", 4.0)) if args.listen is None else args.listen,
                     "track": bool(st.get("track", True)),
                     "kp": float(st.get("kp", KP)), "ki": float(st.get("ki", KI)),
                     "min_q": float(st.get("min_q", MIN_Q)),
-                    "outs": self.outs}
+                    "outs": self.outs,
+                    "recal": lambda: self.run_calibration(runs=1)}
         # Devices are saved by name, because the device numbers can change.
         self.saved_in = st.get("input")
         self.saved_outs = st.get("outputs") or [None]
         self.in_dev = args.input_device
         self.out_devs = list(args.output_device) if args.output_device else None
         self.resolved = False
-        self.autocal = True
+        self.autocal = bool(st.get("autocal", True))
         self.monitor = False
         self.spk_trim = dict(st.get("speaker_trim_ms") or {})     # speaker name -> trim, ms
         self.cal = dict(st.get("calibration_ms") or {})           # "input|output" -> ms
@@ -864,6 +1523,11 @@ class App:
         self.proc = 0.6                 # measured match + load time, s
         self.window = 0.0               # length of the snippet in the last match, s
         self.eng = self.worker = None
+        self.an_busy = ""               # name of the track in analysis
+        self.layers = dict(st.get("layers") or {})          # track name -> list of instruments
+        self.levels = {k: float(v) for k, v in (st.get("instrument_levels") or {}).items()}
+        self.layer_level = float(st.get("layer_level", 1.0))
+        self.ly_busy = False
         self.mode = "sync"
         self.streams = []
         self.in_name = ""
@@ -876,12 +1540,17 @@ class App:
             "outputs": self.saved_outs,
             "trim_ms": self.cfg["trim_ms"],
             "listen_s": self.cfg["listen"],
+            "autocal": self.autocal,
             "track": self.cfg["track"],
             "kp": self.cfg["kp"],
             "ki": self.cfg["ki"],
             "min_q": self.cfg["min_q"],
+            "layers": self.layers,
+            "instrument_levels": self.levels,
+            "layer_level": self.layer_level,
             "speaker_trim_ms": self.spk_trim,
             "calibration_ms": self.cal,
+            **({"gui_mixer": self.gui_mixer} if self.gui_mixer else {}),
         })
 
     # ---- audio and worker ----
@@ -894,7 +1563,7 @@ class App:
                 pass
         self.streams = []
 
-    def open_audio(self):
+    def open_audio(self, microphone=True, calibrate_on_open=True):
         self.close()
         self.eng = Engine()
         outs = []
@@ -906,7 +1575,17 @@ class App:
                     self.out_devs = [find_device(n, "output") for n in self.saved_outs]
                     self.out_devs = list(dict.fromkeys(self.out_devs))
                 self.resolved = True
-            st, self.in_name, name = open_stream(self.eng, self.in_dev, self.out_devs[0])
+            if microphone:
+                st, self.in_name, name = open_stream(self.eng, self.in_dev, self.out_devs[0])
+            else:
+                # Reuse calibration measured for the normal listening position.
+                # Device enumeration does not open a microphone stream.
+                try:
+                    import sounddevice as sd
+                    self.in_name = sd.query_devices(self.in_dev, "input")["name"]
+                except Exception:
+                    self.in_name = self.saved_in or ""
+                st, name = open_output(self.eng.player, self.out_devs[0])
             st.start()
             self.streams.append(st)
             outs.append((name, self.eng.player))
@@ -921,28 +1600,32 @@ class App:
             self.outs[:] = []
             self.out_devs = self.out_devs or [None]
             self.state = "no audio"
-            print(f"Audio did not start: {err}")
+            self.last = f"Audio did not start: {err}"
+            print(self.last)
             return False
         self.outs[:] = [dict(name=name, key=f"{self.in_name}|{name}", player=player,
                              e=self.cal.get(f"{self.in_name}|{name}", 0.0) / 1000,
                              cal=f"{self.in_name}|{name}" in self.cal,
                              trim=float(self.spk_trim.get(name, 0.0)))
                         for name, player in outs]
-        self.saved_in = None if self.in_dev is None else self.in_name
+        if microphone:
+            self.saved_in = None if self.in_dev is None else self.in_name
         self.saved_outs = [None if d is None else o["name"] for d, o in zip(self.out_devs, self.outs)]
         self.state = "idle"
-        if self.autocal:
+        if microphone and calibrate_on_open and self.autocal:
             # Measured: the latency error changes by 20 ms or more between
             # stream openings. It is constant while the stream stays open.
             print("Automatic calibration (3 chirps for each speaker) ...")
             self.run_calibration(runs=1)
         return True
 
-    def run_calibration(self, runs):
+    def run_calibration(self, runs, stop=None):
         self.state = "calibrating"
         for k, o in enumerate(self.outs, 1):
             print(f"Speaker {k}: {o['name']}")
-            e = calibrate(self.eng, o["player"], runs)
+            e = calibrate(self.eng, o["player"], runs, stop)
+            if stop is not None and stop.is_set():
+                break
             if e is not None:
                 o["e"], o["cal"] = e, True
                 self.cal[o["key"]] = round(e * 1000, 3)
@@ -962,6 +1645,11 @@ class App:
                               f"{info['pos_c']:.2f} s and fine {info['pos']:.2f} s "
                               + ("agree" if info["agree"] else "do not agree"))
             return
+        if state == "jump":
+            self.last = f"jump of {info['e_ms']:+.1f} ms (phone seek or audio latency change)"
+            print(f"JUMP of {info['e_ms']:+.1f} ms after LOCK: phone seek or audio latency change. "
+                  "Calibrating and acquiring again ...")
+            return
         if state == "lost":
             self.last = "phone lost (pause, stop or track change)"
             print("LOST the phone signal. Acquiring again ...")
@@ -980,6 +1668,7 @@ class App:
         if state == "listening":
             self.t_listen = time.time()
         if state == "playing":
+            self.attach_layers()
             self.info, self.trk = info, {}
             self.t_lock = time.time()
             self.last = ""
@@ -1023,6 +1712,20 @@ class App:
 
     # ---- status ----
     def status_text(self):
+        text = self._status_main()
+        ent = self._current()
+        if self.an_busy:
+            text += f"\n ♪ analysing {self.an_busy} ({AUDIO_MODEL}, {TEXT_MODEL}) ... "
+        elif ent is not None and ent["analysis"]:
+            text += "\n " + analysis_line(ent["analysis"]) + " "
+        if ent is not None:
+            on = [i for i in self.layers.get(ent["name"], []) if i in INSTRUMENTS]
+            if on or self.ly_busy:
+                text += ("\n + playing with: " + (", ".join(on) or "none") + f" (level {self.layer_level:g})"
+                         + (" ... building" if self.ly_busy else "") + " ")
+        return text
+
+    def _status_main(self):
         trim = f"trim {self.cfg['trim_ms']:+.1f} ms"
         if self.state in ("listening", "matching") and self.eng is not None:
             total = self.cfg["listen"]
@@ -1048,7 +1751,7 @@ class App:
                 return head + f" | tracking off, acquired {int(time.time() - self.t_lock)} s ago | {trim} "
             if not t:
                 return head + f" | 2 PULL-IN: first measurement ... | {trim} "
-            phase = {"LOCK": "3 LOCK"}.get(t["stage"], "2 " + t["stage"])
+            phase = {"LOCK": "3 LOCK", "HOLD": "3 HOLD"}.get(t["stage"], "2 " + t["stage"])
             head += f" | {phase} | {trim} "
             if t["e_ms"] is None:
                 return head + f"\n no measurement (start or end of the track), coast {t['coast']:.0f} s "
@@ -1092,6 +1795,185 @@ class App:
         self.music = path
         self.save()
         self.start_sync()
+        for ent in self.lib:
+            if self.layers.get(ent["name"]) and ent["audio"] is not None:
+                self.build_layers(ent)
+        self.analyse_async(self.lib[:3] if len(self.lib) <= 3 else
+                           [e for e in self.lib if e["path"] and os.path.exists(e["path"] + AN_SUFFIX)])
+
+    def analyse_async(self, entries, force=False):
+        """Genre, instruments and layer suggestions, in the background. Saved beside the music file."""
+        def work():
+            for ent in entries:
+                cached = ent["path"] and not force and analysis_load(ent["path"])
+                if not cached:
+                    self.an_busy = ent["name"]
+                    print(f"Analysing {ent['name']} with {AUDIO_MODEL} and {TEXT_MODEL} (1 to 2 minutes, first time only) ...")
+                try:
+                    ent["analysis"] = analyse(ent, force)
+                    print(("Analysis from file: " if cached else "Analysis: ") + analysis_line(ent["analysis"]))
+                    for note in ent["analysis"]["notes"]:
+                        print("  note: " + note)
+                except Exception as err:
+                    print(f"Analysis of {ent['name']} failed: {err}")
+                self.an_busy = ""
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- extra instruments ----
+    def build_layers(self, ent):
+        """Render the selected instruments of one track in the background, then give them to the players."""
+        sel = [i for i in self.layers.get(ent["name"], []) if i in INSTRUMENTS]
+
+        def work():
+            self.ly_busy = True
+            try:
+                if not sel:
+                    ent["layer"] = None
+                else:
+                    ensure(ent, audio=True)
+                    if ent.get("beats") is None:
+                        facts = (ent["analysis"] or {}).get("facts") or music_facts(ent["lo"])
+                        ent["facts"] = facts
+                        ent["beats"] = beat_grid(ent["lo"], facts["beat_s"])
+                    key = (ent["analysis"] or {}).get("facts", ent.get("facts", {})).get("key", "A minor")
+                    ent["layer"] = render_layers(len(ent["audio"]), ent["beats"], key, sel, self.levels)
+                self.attach_layers()
+                print("Instruments: " + (", ".join(sel) if sel else "none"))
+            except Exception as err:
+                print(f"The instruments were not built: {err}")
+            self.ly_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def attach_layers(self):
+        """Give each player the layer of the track that it plays."""
+        for o in self.outs:
+            pl = o["player"]
+            pl.layer_gain = self.layer_level
+            pl.layer = next((e.get("layer") for e in self.lib if e["audio"] is not None and pl.buf is e["audio"]), None)
+
+    def _pick(self, arg):
+        names = list(INSTRUMENTS)
+        out = []
+        for w in arg.replace(",", " ").split():
+            w = w.lower()
+            if w.isdigit() and 1 <= int(w) <= len(names):
+                out.append(names[int(w) - 1])
+            else:
+                hits = [n for n in names if n.startswith(w)]
+                if len(hits) != 1:
+                    print(f"Not an instrument: {w}. Use /instruments to see the list.")
+                    return None
+                out.append(hits[0])
+        return out
+
+    def c_instruments(self, arg):
+        ent = self._current()
+        on = self.layers.get(ent["name"], []) if ent else []
+        sug = [a["name"] for a in ((ent or {}).get("analysis") or {}).get("add", [])]
+        print(f"Instruments for {ent['name'] if ent else '(no track)'}   (overall level {self.layer_level:g})")
+        for k, (name, (desc, lvl)) in enumerate(INSTRUMENTS.items(), 1):
+            src = "recorded" if sample_bank(name) else "synth   "
+            print(f"  {k:2d} [{'x' if name in on else ' '}] {name:8s} {src} level {self.levels.get(name, lvl):<4g} {desc}"
+                  + ("   <- suggested" if name in sug else ""))
+        print("Use: /add trumpet sax 5   /add suggested   /remove guitar   /remove all   /level sax 0.5   /layers 0.8")
+
+    def _change(self, arg, add):
+        ent = self._current()
+        if ent is None:
+            print("No music is loaded. Use /load <path>.")
+            return
+        cur = [i for i in self.layers.get(ent["name"], []) if i in INSTRUMENTS]
+        if arg.strip().lower() == "all":
+            picks = list(INSTRUMENTS)
+        elif arg.strip().lower() == "suggested":
+            picks = [a["name"] for a in (ent["analysis"] or {}).get("add", [])]
+            if not picks:
+                print("No suggestion is available. Use /analyze.")
+                return
+        else:
+            picks = self._pick(arg)
+        if not picks:
+            if picks is not None:
+                print("Use: /add <instrument ...>  or  /remove <instrument ...>. /instruments shows the list.")
+            return
+        cur = [i for i in INSTRUMENTS if (i in cur or i in picks)] if add else [i for i in cur if i not in picks]
+        self.layers[ent["name"]] = cur
+        self.save()
+        self.build_layers(ent)
+
+    def c_add(self, arg):
+        self._change(arg, True)
+
+    def c_remove(self, arg):
+        self._change(arg, False)
+
+    def c_level(self, arg):
+        parts = arg.split()
+        picks = self._pick(parts[0]) if len(parts) == 2 else None
+        try:
+            v = float(parts[1])
+            assert picks and 0 <= v <= 3
+        except (IndexError, ValueError, AssertionError):
+            print("Use: /level <instrument> <0 to 3>, e.g. /level sax 0.5")
+            return
+        self.levels[picks[0]] = v
+        self.save()
+        ent = self._current()
+        if ent is not None:
+            self.build_layers(ent)
+
+    def c_layers(self, arg):
+        try:
+            v = float(arg)
+            assert 0 <= v <= 3
+        except (ValueError, AssertionError):
+            print("Use: /layers <0 to 3>. Overall level of the added instruments. 0 = off.")
+            return
+        self.layer_level = v
+        self.save()
+        self.attach_layers()
+        print(f"Overall instrument level {v:g}")
+
+    def _current(self):
+        """The track that plays, or the first loaded track."""
+        name = self.info.get("name") if self.state == "playing" else None
+        for ent in self.lib:
+            if ent["name"] == name:
+                return ent
+        return self.lib[0] if self.lib else None
+
+    def c_analyze(self, arg):
+        ent = self._current()
+        if ent is None:
+            print("No music is loaded. Use /load <path>.")
+        elif self.an_busy:
+            print(f"The analysis of {self.an_busy} is in progress.")
+        else:
+            self.analyse_async([ent], force=True)
+
+    def c_analysis(self, arg):
+        ent = self._current()
+        d = ent and ent["analysis"]
+        if not d:
+            print("No analysis is available yet. Use /analyze.")
+            return
+        f = d["facts"]
+        print(f"{d['file']}  ({_mmss(d['duration_s'])}, analysed {d['analysed']} with {d['models']['audio']} and {d['models']['text']})")
+        print(f"  measured     {f['tempo_bpm']} BPM (beat {f['beat_s']} s) | key {f['key']} (alternative {f['key_alternative']},"
+              f" margin {f['key_margin']}) | energy low/mid/high {f['balance_pct']['low_60_250']}/"
+              f"{f['balance_pct']['mid_250_1000']}/{f['balance_pct']['high_1000_4000']} %")
+        print(f"  genre        {d['genre']} / {d['subgenre']}   mood: {d['mood']}")
+        print(f"  instruments  {', '.join(d['instruments'])}")
+        print("  to add")
+        for a in d["add"]:
+            print(f"    - {a['name']}: {a['role']} ({a['why']})")
+        print("  the audio model heard")
+        for c in d["listening"]:
+            print(f"    {_mmss(c['at_s'])}  {c['genre_mood']} | {c['instruments']}")
+        for note in d["notes"]:
+            print("  note: " + note)
+        if ent["path"]:
+            print(f"  file         {ent['path'] + AN_SUFFIX}")
 
     def c_tracks(self, arg):
         if not self.lib:
@@ -1149,6 +2031,13 @@ class App:
         if self.mode == "sync" and self.worker and self.worker.is_alive() and self.state == "playing":
             self.resync.set()
 
+    def c_autocal(self, arg):
+        v = self._onoff(arg, "autocal")
+        if v is not None:
+            self.autocal = v
+            self.save()
+            print("Calibration chirps at the start: " + ("on." if v else "off. The stored calibration is used. Use /calibrate if the sound has an echo."))
+
     def c_monitor(self, arg):
         v = self._onoff(arg, "monitor")
         if v is not None:
@@ -1192,6 +2081,8 @@ class App:
             print(f"  error e    {e}   (phone time - Mac target time)")
             print(f"  P term     {t['p_ppm']:+.2f} ppm    I term {t['i_ppm']:+.2f} ppm    command f {t['f_ppm']:+.2f} ppm (Mac speed)")
             print(f"  quality q  {q}    measurement delay {t['delay']:.2f} s")
+        if self.eng is not None:
+            print(f"  audio      stream warnings (overflow or underflow): {self.eng.xruns}")
         for k, o in enumerate(self.outs, 1):
             if o["player"].buf is not None:
                 d = o["player"].stats()
@@ -1516,13 +2407,17 @@ def main():
     ap.add_argument("--calibrate", action="store_true", help="measure the latency error, then exit")
     ap.add_argument("--selftest", action="store_true", help="run the simulation test, then exit")
     ap.add_argument("--list-devices", action="store_true")
+    ap.add_argument("--gui-bridge", action="store_true", help="serve the graphical app over JSON lines")
     ap.add_argument("--input-device", type=int, default=None)
     ap.add_argument("--output-device", type=int, nargs="+", default=None,
                     help="one or more speaker device numbers")
     ap.add_argument("--trim-ms", type=float, default=None, help="positive = Mac plays later")
     ap.add_argument("--listen", type=float, default=None, help="snippet length, s")
     args = ap.parse_args()
-    if args.selftest:
+    if args.gui_bridge:
+        from misync_bridge import serve
+        serve(sys.modules[__name__], args)
+    elif args.selftest:
         selftest()
     elif args.list_devices:
         import sounddevice as sd

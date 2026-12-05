@@ -1,0 +1,352 @@
+<div id="misync-room-preview" class="viz-dotted-background">
+  <section class="ms-panel" aria-label="MiSync room mixer preview">
+    <header>
+      <div><h2>Room motion</h2><p>Shaker over a centred melody</p></div>
+      <select id="ms-layout" aria-label="Speaker layout">
+        <option value="stereo">MacBook stereo</option>
+        <option value="room">Four room speakers</option>
+      </select>
+    </header>
+    <div class="ms-floor" role="img" aria-label="Top-down mix diagram. The diamond is the fixed melody. The dot is the shaker. Bars at each speaker show its share of the shaker.">
+      <svg class="ms-path" width="100%" height="100%" aria-hidden="true">
+        <line class="ms-guide" x1="12%" x2="88%" y1="50%" y2="50%"></line>
+        <line class="ms-guide" x1="50%" x2="50%" y1="14%" y2="86%"></line>
+        <line id="ms-line" class="ms-travel" y1="50%" y2="50%"></line>
+        <ellipse id="ms-orbit" class="ms-travel" cx="50%" cy="50%" rx="0" ry="0" hidden></ellipse>
+      </svg>
+      <div class="ms-speaker" data-channel="0"><i data-lucide="speaker" aria-hidden="true"></i><span>Left</span><b><em></em></b></div>
+      <div class="ms-speaker" data-channel="1"><i data-lucide="speaker" aria-hidden="true"></i><span>Right</span><b><em></em></b></div>
+      <div class="ms-speaker" data-channel="2" hidden><i data-lucide="speaker" aria-hidden="true"></i><span>Rear R</span><b><em></em></b></div>
+      <div class="ms-speaker" data-channel="3" hidden><i data-lucide="speaker" aria-hidden="true"></i><span>Rear L</span><b><em></em></b></div>
+      <span class="ms-anchor"></span><span id="ms-shaker"></span>
+    </div>
+    <div class="ms-legend"><span><i class="ms-key-chord"></i>Centred melody</span><span><i class="ms-key-shaker"></i>Shaker position</span></div>
+    <div class="ms-fields">
+      <label for="ms-width">Travel <output id="ms-width-label" for="ms-width">20%</output>
+        <input id="ms-width" type="range" min="0" max="100" step="1" value="20">
+      </label>
+      <label for="ms-period">Cycle <output id="ms-period-label" for="ms-period">45 s</output>
+        <input id="ms-period" type="range" min="10" max="90" step="1" value="45">
+      </label>
+    </div>
+    <div class="ms-transport">
+      <button type="button" id="ms-play">Play stereo example</button>
+      <label for="ms-volume" class="ms-volume">Volume
+        <input type="range" id="ms-volume" min="0" max="100" value="40" step="1">
+        <output id="ms-volume-label" for="ms-volume">40%</output>
+      </label>
+    </div>
+    <span id="ms-message" role="status" aria-live="polite"></span>
+  </section>
+  <style>
+    #misync-room-preview {
+      --ms-surface: light-dark(#fcfaf6,#222725);
+      --ms-field: light-dark(#efeee6,#191f1d);
+      --ms-ink: light-dark(#242d29,#e9ede6);
+      --ms-muted: light-dark(#536057,#b5bfb7);
+      --ms-rule: light-dark(#cecec2,#444b45);
+      --ms-motion: light-dark(#0c716a,#79dac5);
+      padding: clamp(8px,3%,24px);
+      font-family: -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;
+      color: var(--ms-ink);
+    }
+    #misync-room-preview * {box-sizing:border-box}
+    #misync-room-preview [hidden] {display:none !important}
+    #misync-room-preview .ms-panel {max-width:570px;margin:0 auto;padding:clamp(14px,4%,24px);background:var(--ms-surface);border:1px solid var(--ms-rule);border-radius:18px;box-shadow:0 5px 20px color-mix(in srgb,var(--ms-ink) 8%, transparent)}
+    #misync-room-preview header {display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+    #misync-room-preview h2 {font-size:21px;font-weight:600;letter-spacing:-.035em;line-height:1.2;color:var(--ms-ink);margin:0}
+    #misync-room-preview header p {margin:4px 0 0;color:var(--ms-muted);font-size:13px}
+    #misync-room-preview select, #misync-room-preview button {font:inherit;font-size:13px;min-height:36px;border-radius:8px}
+    #misync-room-preview select {background:var(--ms-surface);color:var(--ms-ink);border:1px solid var(--ms-rule);padding:4px 6px}
+    #misync-room-preview .ms-floor {height:205px;position:relative;isolation:isolate;border-radius:12px;background:var(--ms-field);border:1px solid var(--ms-rule)}
+    #misync-room-preview .ms-path {position:absolute;inset:0}
+    #misync-room-preview .ms-guide {stroke:var(--ms-rule);stroke-width:1;stroke-dasharray:2 6}
+    #misync-room-preview .ms-travel {fill:none;stroke:var(--ms-motion);stroke-width:1.5;opacity:.65}
+    #misync-room-preview .ms-speaker {position:absolute;transform:translate(-50%,-50%);display:grid;justify-items:center;gap:2px;font-size:12px;line-height:1.15;color:var(--ms-ink);padding:4px;background:var(--ms-field)}
+    #misync-room-preview .ms-speaker svg {width:19px;height:19px}
+    #misync-room-preview .ms-speaker b {display:block;width:32px;height:3px;border-radius:2px;overflow:hidden;background:var(--ms-rule);margin-top:3px}
+    #misync-room-preview .ms-speaker em {height:100%;display:block;background:var(--ms-motion);transform-origin:left}
+    #misync-room-preview .ms-anchor, #misync-room-preview #ms-shaker {display:block;position:absolute;left:50%;top:50%}
+    #misync-room-preview .ms-anchor {width:16px;height:16px;border:1.5px solid var(--ms-ink);background:var(--ms-field);transform:translate(-50%,-50%) rotate(45deg)}
+    #misync-room-preview #ms-shaker {width:11px;height:11px;border-radius:50%;background:var(--ms-motion);transform:translate(-50%,-50%);box-shadow:0 0 0 4px color-mix(in srgb,var(--ms-motion) 15%,transparent)}
+    #misync-room-preview .ms-legend {display:flex;justify-content:center;flex-wrap:wrap;gap:8px 20px;margin:9px 0 16px;font-size:12px;color:var(--ms-muted)}
+    #misync-room-preview .ms-legend span {display:inline-flex;align-items:center;gap:7px}
+    #misync-room-preview .ms-legend i {display:inline-block;width:8px;height:8px}
+    #misync-room-preview .ms-key-chord {border:1px solid var(--ms-ink);transform:rotate(45deg)}
+    #misync-room-preview .ms-key-shaker {background:var(--ms-motion);border-radius:50%}
+    #misync-room-preview .ms-fields {display:grid;grid-template-columns:1fr 1fr;gap:18px}
+    #misync-room-preview label {color:var(--ms-ink);font-size:13px}
+    #misync-room-preview output {color:var(--ms-muted);font-variant-numeric:tabular-nums}
+    #misync-room-preview .ms-fields label {display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px}
+    #misync-room-preview input {accent-color:var(--ms-motion);min-width:0;margin:0;width:100%}
+    #misync-room-preview .ms-fields input {grid-column:1/-1}
+    #misync-room-preview .ms-transport {display:flex;justify-content:space-between;align-items:center;gap:8px 16px;flex-wrap:wrap;margin-top:16px;padding-top:12px;border-top:1px solid var(--ms-rule)}
+    #misync-room-preview button {font-weight:550;background:var(--ms-ink);color:var(--ms-surface);border:0;padding:7px 13px}
+    #misync-room-preview .ms-volume {display:flex;align-items:center;gap:6px}
+    #misync-room-preview .ms-volume input {width:68px}
+    #misync-room-preview .ms-volume output {min-width:30px;text-align:right}
+    #misync-room-preview #ms-message {display:block;font-size:12px;color:var(--ms-muted)}
+    #misync-room-preview #ms-message:not(:empty) {margin-top:8px}
+    @media (pointer:coarse) {#misync-room-preview :is(button,select,input) {min-height:44px}}
+  </style>
+</div>
+<script>
+(() => {
+  function createStereoExample() {
+    let active = null;
+    let volume = 0.45;
+    let pan = 0;
+    const limit = (value, low, high) => Math.max(low, Math.min(high, value));
+
+    function setPan(value) {
+      if (!Number.isFinite(value)) return;
+      pan = limit(value, -1, 1);
+      if (active) active.panner.pan.setTargetAtTime(pan, active.ctx.currentTime, 0.035);
+    }
+
+    function setVolume(value) {
+      if (!Number.isFinite(value)) return;
+      volume = limit(value, 0, 1);
+      if (active) active.master.gain.setTargetAtTime(volume, active.ctx.currentTime, 0.025);
+    }
+
+    function pluck(ctx, output, frequency, when) {
+      const tone = ctx.createOscillator();
+      const envelope = ctx.createGain();
+      tone.type = "sine";
+      tone.frequency.value = frequency;
+      envelope.gain.setValueAtTime(0, when);
+      envelope.gain.linearRampToValueAtTime(0.13, when + 0.018);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, when + 0.86);
+      tone.connect(envelope).connect(output);
+      tone.onended = () => { tone.disconnect(); envelope.disconnect(); };
+      tone.start(when);
+      tone.stop(when + 0.88);
+    }
+
+    function shake(state, when, level) {
+      const noise = state.ctx.createBufferSource();
+      const envelope = state.ctx.createGain();
+      noise.buffer = state.noise;
+      envelope.gain.setValueAtTime(0, when);
+      envelope.gain.linearRampToValueAtTime(level, when + 0.012);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, when + 0.12);
+      noise.connect(envelope).connect(state.filter);
+      noise.onended = () => { noise.disconnect(); envelope.disconnect(); };
+      noise.start(when);
+      noise.stop(when + 0.13);
+    }
+
+    function stop() {
+      const state = active;
+      active = null;
+      if (!state) return;
+      clearInterval(state.timer);
+      const {ctx, master} = state;
+      const close = () => { if (ctx.state !== "closed") ctx.close().catch(() => {}); };
+      if (ctx.state === "running" && master) {
+        master.gain.setTargetAtTime(0, ctx.currentTime, 0.008);
+        setTimeout(close, 55);
+      } else {
+        close();
+      }
+    }
+
+    async function start() {
+      if (active) return active.ready;
+      const Audio = window.AudioContext || window.webkitAudioContext;
+      if (!Audio) throw new Error("This browser does not support audio playback.");
+      const ctx = new Audio();
+      const state = {ctx, timer: null, ready: null};
+      active = state;
+      try {
+        const master = state.master = ctx.createGain();
+        master.gain.value = volume;
+        master.connect(ctx.destination);
+        const panner = state.panner = ctx.createStereoPanner();
+        panner.pan.value = pan;
+        panner.connect(master);
+        const filter = state.filter = ctx.createBiquadFilter();
+        filter.type = "bandpass";
+        filter.frequency.value = 4300;
+        filter.Q.value = 0.75;
+        filter.connect(panner);
+        state.noise = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * 0.14), ctx.sampleRate);
+        const samples = state.noise.getChannelData(0);
+        for (let i = 0; i < samples.length; i++) samples[i] = Math.random() * 2 - 1;
+
+        state.ready = (async () => {
+          await ctx.resume();
+          if (active !== state) return;
+          const notes = [220, 329.63, 392, 493.88, 261.63, 329.63, 440, 392];
+          let beat = 0;
+          let when = ctx.currentTime + 0.045;
+          function schedule() {
+            if (active !== state) return;
+            when = Math.max(when, ctx.currentTime + 0.012);
+            while (when < ctx.currentTime + 0.14) {
+              shake(state, when, beat % 2 ? 0.15 : 0.10);
+              if (beat % 2 === 0) pluck(ctx, master, notes[(beat / 2) % notes.length], when);
+              beat++;
+              when += 0.30;
+            }
+          }
+          schedule();
+          state.timer = setInterval(schedule, 65);
+        })();
+        await state.ready;
+      } catch (error) {
+        if (active !== state) return;
+        stop();
+        throw error;
+      }
+    }
+
+    return {start, setPan, setVolume, stop};
+  }
+
+  const root = document.getElementById("misync-room-preview");
+  const find = selector => root.querySelector(selector);
+  const layout = find("#ms-layout"), width = find("#ms-width"), period = find("#ms-period");
+  const volume = find("#ms-volume"), play = find("#ms-play"), message = find("#ms-message");
+  const target = find("#ms-shaker"), line = find("#ms-line"), orbit = find("#ms-orbit");
+  const speakers = Array.from(root.querySelectorAll(".ms-speaker"), element => ({
+    element, name: element.querySelector("span"), bar: element.querySelector("em")
+  }));
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let phase = 1 / 8, running = false, animation = 0, progress = 0, lastTime = 0, example = null;
+  let playbackId = 0;
+  const tau = 2 * Math.PI;
+
+  function updateLayout() {
+    const room = layout.value === "room";
+    const positions = room ? [[16,18],[84,18],[84,82],[16,82]] : [[11,50],[89,50]];
+    const names = room ? ["Front L","Front R","Rear R","Rear L"] : ["Left","Right"];
+    speakers.forEach(({element, name}, i) => {
+      element.hidden = i >= positions.length;
+      if (element.hidden) return;
+      element.style.left = positions[i][0] + "%";
+      element.style.top = positions[i][1] + "%";
+      name.textContent = names[i];
+    });
+    line.toggleAttribute("hidden", room);
+    orbit.toggleAttribute("hidden", !room);
+    volume.closest("label").hidden = room;
+    play.textContent = running ? "Stop example" : room ? "Preview room motion" : "Play stereo example";
+  }
+
+  function draw() {
+    const room = layout.value === "room", depth = Number(width.value) / 100;
+    const pan = depth * Math.sin(tau * phase);
+    example?.setPan(pan);
+    const angle = tau * (running && reduced.matches ? Math.round(phase * 4) / 4 : phase);
+    const x = depth * Math.sin(angle), y = room ? -depth * Math.cos(angle) : 0;
+    const reach = room ? 30 : 32;
+    target.style.left = (50 + reach * x) + "%";
+    target.style.top = (50 + 30 * y) + "%";
+    line.setAttribute("x1", (50 - reach * depth) + "%");
+    line.setAttribute("x2", (50 + reach * depth) + "%");
+    orbit.setAttribute("rx", 30 * depth + "%");
+    orbit.setAttribute("ry", 30 * depth + "%");
+    const left = (1 - x) / 2, front = (1 - y) / 2;
+    const weights = room ? [left * front,(1-left) * front,(1-left) * (1-front),left * (1-front)]
+                         : [Math.cos((x+1)*Math.PI/4)**2,Math.sin((x+1)*Math.PI/4)**2];
+    weights.forEach((weight, i) => speakers[i].bar.style.transform = "scaleX(" + weight + ")");
+  }
+
+  function updateControls() {
+    find("#ms-width-label").textContent = width.value + "%";
+    find("#ms-period-label").textContent = period.value + " s";
+    find("#ms-volume-label").textContent = volume.value + "%";
+    example?.setVolume(Number(volume.value) / 100);
+    draw();
+  }
+
+  function stop() {
+    playbackId++;
+    running = false;
+    cancelAnimationFrame(animation);
+    example?.stop();
+    example = null;
+    updateLayout();
+  }
+
+  function frame(now) {
+    if (!running) return;
+    const advance = (now - lastTime) / (1000 * Number(period.value));
+    lastTime = now;
+    progress += advance;
+    if (progress >= 1) {
+      phase = 1 / 8;
+      stop();
+      draw();
+      return;
+    }
+    phase = 1 / 8 + progress;
+    draw();
+    animation = requestAnimationFrame(frame);
+  }
+
+  play.addEventListener("click", async () => {
+    if (running) { stop(); return; }
+    message.textContent = "";
+    const currentId = ++playbackId;
+    running = true;
+    progress = 0;
+    phase = 1 / 8;
+    updateLayout();
+    if (layout.value === "stereo") {
+      let session;
+      try {
+        session = createStereoExample();
+        example = session;
+        updateControls();
+        await session.start();
+      } catch {
+        if (currentId !== playbackId) return;
+        session?.stop();
+        example = null;
+        message.textContent = "Sound is unavailable here. The diagram still shows the movement.";
+      }
+      if (currentId !== playbackId) return;
+    }
+    lastTime = performance.now();
+    animation = requestAnimationFrame(frame);
+  });
+  function restore(snapshot) {
+    const settings = snapshot?.modelContent;
+    if (!settings || typeof settings !== "object") return;
+    if (["stereo","room"].includes(settings.layout) && settings.layout !== layout.value) {
+      stop();
+      phase = 1 / 8;
+      layout.value = settings.layout;
+    }
+    for (const [input, value] of [[width,settings.travel],[period,settings.cycle],[volume,settings.volume]]) {
+      if (typeof value === "number" && Number.isFinite(value)) input.value = value;
+    }
+    updateLayout();
+    updateControls();
+  }
+  function save() {
+    window.openai?.setWidgetState?.({modelContent:{
+      layout:layout.value, travel:Number(width.value), cycle:Number(period.value), volume:Number(volume.value)
+    }}).catch(() => {});
+  }
+  layout.addEventListener("change", () => {
+    stop(); phase = 1 / 8; message.textContent = ""; updateControls(); save();
+  });
+  for (const field of [width,period,volume]) {
+    field.addEventListener("input", updateControls);
+    field.addEventListener("change", save);
+  }
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
+  window.addEventListener("pagehide", stop);
+  window.addEventListener("openai:set_globals", event => {
+    const snapshot = event.detail?.globals?.widgetState;
+    if (snapshot) restore(snapshot);
+  });
+  updateLayout();
+  updateControls();
+  restore(window.openai?.widgetState);
+})();
+</script>

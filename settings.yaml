@@ -5,7 +5,19 @@ outputs:
 - null
 trim_ms: 400.0
 listen_s: 4.0
+autocal: true
+track: true
+kp: 0.2
+ki: 0.01
+min_q: 25.0
+layers:
+  numark.mp3:
+  - shaker
+  - vinyl
+  - monks
+instrument_levels: {}
+layer_level: 1.0
 speaker_trim_ms: {}
 calibration_ms:
-  MacBook Pro Microphone|MacBook Pro Speakers: 91.191
+  MacBook Pro Microphone|MacBook Pro Speakers: 90.67
   MacBook Pro Microphone|DELL U4323QE: 106.03029100457206
