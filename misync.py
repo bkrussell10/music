@@ -77,6 +77,8 @@ TRK_LOST = 8.0        # coast time before LOST, s
 TRK_MAX_PPM = 500.0   # limit of the rate command
 KP, KI = 0.2, 0.01    # default loop gains, 1/s and 1/s^2
 MIN_Q = 25.0          # detector quality. Measured: 46-69 at the true position, 3-17 at a wrong one
+ALT_SEARCH = 8.0      # background search on each side of the current position, s
+ALT_CONFIRM = 15.0    # consecutive seconds of a stronger, consistent candidate
 
 LEGACY_SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.yaml")
 SETTINGS_FILE = os.environ.get("MISYNC_SETTINGS_PATH") or LEGACY_SETTINGS_FILE
@@ -345,6 +347,8 @@ class Engine:
     def __init__(self, fs=FS):
         self.fs = fs
         self.ring = np.zeros(fs * 30, np.float32)
+        self.output_ring = np.zeros(fs * 30, np.float32)
+        self.wave_anchor = None
         self.n_in = 0
         self.adc_anchor = (0.0, 0)
         self.level = 0.0                # microphone RMS, smoothed
@@ -358,6 +362,33 @@ class Engine:
         self.level += 0.2 * (float(np.sqrt(np.mean(indata[:, 0] ** 2))) - self.level)
         self.n_in += frames
         self.player.render(outdata, frames, dac_time)
+        self.output_ring[idx] = outdata[:, 0]
+        self.wave_anchor = (adc_time, dac_time, self.n_in - frames, self.n_in)
+
+    def waveform(self, seconds=15.0, bins=600):
+        """RMS envelopes for the same ADC and DAC time interval."""
+        anchor = self.wave_anchor
+        if anchor is None:
+            return None
+        adc, dac, start, end = anchor
+        offset = round((adc - dac) * self.fs)
+        input_end = min(end, end - offset)
+        available = min(input_end, input_end + offset, len(self.ring) - self.fs)
+        count = min(int(seconds * self.fs), available)
+        bins = min(bins, count // max(1, self.fs // 200))
+        if bins < 2:
+            return None
+        count = count // bins * bins
+        input_start = input_end - count
+        output_start = input_start + offset
+        if min(input_start, output_start) < 0 or max(end - input_start, end - output_start) >= len(self.ring):
+            return None
+        indices = np.arange(count)
+        mic = self.ring[(input_start + indices) % len(self.ring)].copy()
+        played = self.output_ring[(output_start + indices) % len(self.output_ring)].copy()
+        def envelope(samples):
+            return np.sqrt(np.mean(samples.reshape(bins, -1) ** 2, axis=1)).tolist()
+        return dict(played=envelope(played), mic=envelope(mic), seconds=count / self.fs)
 
     def _slice(self, start, n):
         t_anchor, f_anchor = self.adc_anchor
@@ -642,6 +673,64 @@ def _bands8(x8):
     return np.clip((db - db.max() + 30) / 30, 0, 1)
 
 
+def pilot_envelope_similarity(mic, reference, shift=0):
+    """Compare time-varying energy in four parts of the protected tracking band."""
+    shift = int(round(shift))
+    if shift > 0:
+        mic, reference = mic[:-shift], reference[shift:]
+    elif shift < 0:
+        mic, reference = mic[-shift:], reference[:shift]
+    if len(mic) < FS_LO:
+        return None
+    f, _, a = signal.stft(mic, fs=FS_LO, nperseg=512, noverlap=384, boundary=None)
+    _, _, b = signal.stft(reference, fs=FS_LO, nperseg=512, noverlap=384, boundary=None)
+    edges = np.linspace(PILOT[0], PILOT[1], 5)
+    scores = []
+    for low, high in zip(edges[:-1], edges[1:]):
+        band = (f >= low) & (f < high)
+        x = np.log(np.sum(abs(a[band]) ** 2, axis=0) + 1e-12)
+        y = np.log(np.sum(abs(b[band]) ** 2, axis=0) + 1e-12)
+        x, y = x - x.mean(), y - y.mean()
+        norm = np.linalg.norm(x) * np.linalg.norm(y)
+        scores.append(float(np.dot(x, y) / norm) if norm > 1e-12 else 0.0)
+    return scores
+
+
+def envelope_match(scores):
+    """Require agreement across the tracking band, not only a timing peak."""
+    return scores is not None and sum(s >= 0.15 for s in scores) >= 3 and np.mean(scores) >= 0.25
+
+
+def alternative_match(x8, lo, expected, min_q):
+    """Find a stronger position in the phone-only band near the current position."""
+    n = len(x8)
+    centre = int(round(expected * FS_LO))
+    radius = int(ALT_SEARCH * FS_LO)
+    first = max(0, centre - radius)
+    last = min(len(lo) - n, centre + radius)
+    if last <= first or centre < 0 or centre + n > len(lo):
+        return None
+    sos = signal.butter(3, PILOT, btype="bandpass", fs=FS_LO, output="sos")
+    mic = signal.sosfiltfilt(sos, x8)
+    ref = signal.sosfiltfilt(sos, lo[first:last + n])
+    corr = signal.correlate(ref, mic, mode="valid", method="fft")
+    envelope = np.abs(signal.hilbert(corr))
+    energy = np.concatenate(([0.0], np.cumsum(ref.astype(np.float64) ** 2)))
+    envelope /= np.sqrt(np.maximum(energy[n:] - energy[:-n], 1e-20))
+    guard = int(0.1 * FS_LO)
+    near = centre - first
+    envelope[max(0, near - guard):min(len(envelope), near + guard + 1)] = 0
+    candidate = first + int(np.argmax(envelope))
+    _, current_q, _ = pilot_detect(x8, lo[centre:centre + n])
+    d, candidate_q, _ = pilot_detect(x8, lo[candidate:candidate + n])
+    # The candidate segment must also have a strong, unambiguous pilot peak.
+    if candidate_q < min_q or candidate_q <= current_q * 1.1:
+        return None
+    if not envelope_match(pilot_envelope_similarity(x8, lo[candidate:candidate + n], d)):
+        return None
+    return (candidate + d) / FS_LO, current_q, candidate_q
+
+
 class Tracker:
     """Phase and frequency lock of the Mac playback to the phone.
 
@@ -662,6 +751,12 @@ class Tracker:
         self.was_locked = False
         self.big = []                   # large errors seen after LOCK
         self.stage = "PULL-IN"
+        self.alt_thread = None
+        self.alt_result = None
+        self.alt_anchor = None
+        self.alt_since = None
+        self.alt_seen = None
+        self.alt_quality = None
 
     def due(self):
         return self.eng.n_in - self.n_last >= TRK_UPD * self.eng.fs
@@ -674,6 +769,7 @@ class Tracker:
         self.updates += 1
         x, t_w = eng.latest(TRK_WIN)
         e = q = None
+        envelope_scores = None
         delay = 0.0
         view = {}
         if x is not None:
@@ -690,26 +786,65 @@ class Tracker:
             if i0 >= 0 and i0 + n <= len(self.lo):
                 seg = self.lo[i0: i0 + n]
                 d, q, env = pilot_detect(x8, seg)
+                envelope_scores = pilot_envelope_similarity(x8, seg, d)
                 e = -(d - (exact - i0)) / FS_LO
                 mid = len(env) // 2
                 view = dict(env=env[mid - 40: mid + 41: 2] / (env.max() + 1e-30),   # +/- 5 ms
-                            mic=_bands8(x8), file=_bands8(seg))
+                            correlation=env[::2] / (env.max() + 1e-30),
+                            mic=_bands8(x8), file=_bands8(seg), envelope_bands=envelope_scores)
+                if self.alt_thread is not None and not self.alt_thread.is_alive():
+                    result = self.alt_result
+                    self.alt_thread = None
+                    self.alt_result = None
+                    if result is None:
+                        self.alt_anchor = self.alt_since = self.alt_seen = self.alt_quality = None
+                    else:
+                        candidate_anchor, observed, quality = result
+                        if (self.alt_anchor is None or abs(candidate_anchor - self.alt_anchor) > 0.05
+                                or observed - self.alt_seen > 2.5):
+                            self.alt_since = observed
+                        self.alt_anchor, self.alt_seen, self.alt_quality = candidate_anchor, observed, quality
+                        if observed - self.alt_since >= ALT_CONFIRM:
+                            correction = candidate_anchor - pl.t0
+                            for output in self.outs:
+                                output["player"].shift(correction)
+                            self.steps += 1
+                            self.alt_anchor = self.alt_since = self.alt_seen = self.alt_quality = None
+                            self.big = []
+                            self.good = 0
+                            self.stage = "PULL-IN"
+                            return dict(stage=self.stage, e_ms=None, q=None, p_ppm=0.0,
+                                        i_ppm=-self.I * 1e6, f_ppm=-self.I * 1e6, delay=delay,
+                                        coast=0.0, updates=self.updates, steps=self.steps, kp=cfg["kp"], ki=cfg["ki"], **view)
+                if self.alt_thread is None:
+                    def find_alternative(samples=x8.copy(), expected=exact / FS_LO, timestamp=t_w,
+                                         adjustment=rate * delay - o["e"] + (cfg["trim_ms"] + o["trim"]) / 1000):
+                        try:
+                            match = alternative_match(samples, self.lo, expected, cfg["min_q"])
+                            if match:
+                                position, _, quality = match
+                                self.alt_result = (timestamp - position + adjustment, timestamp, quality)
+                        except Exception:
+                            self.alt_result = None
+                    self.alt_thread = threading.Thread(target=find_alternative, daemon=True)
+                    self.alt_thread.start()
         kp, ki, lim = cfg["kp"], cfg["ki"], TRK_MAX_PPM * 1e-6
         P = 0.0
-        if e is None or q < cfg["min_q"]:
+        if e is None or q < cfg["min_q"] or not envelope_match(envelope_scores):
             self.coast += dt                            # hold the frequency, no phase term
             self.good = 0
-            self.stage = "LOST" if self.coast > TRK_LOST else "COAST"
+            checking = self.alt_seen is not None and t_w is not None and t_w - self.alt_seen < 2.5
+            self.stage = "LOST" if self.coast > TRK_LOST and not checking else "COAST"
         elif abs(e) > TRK_STEP and self.was_locked:
-            # Sudden jump after LOCK. A dropped audio block gives a wrong value for 1 or 2
-            # updates, so wait. If 3 updates in a row agree within 1 ms, the jump is real
-            # (phone seek or latency change): step the playback, with no interruption.
-            self.big.append(e)
+            # After lock, require a consistent large shift for 15 seconds.
+            self.big.append((eng.n_in / eng.fs, e))
             self.good = 0
             self.stage = "HOLD"
-            if len(self.big) >= 3 and max(self.big[-3:]) - min(self.big[-3:]) < 0.001:
+            if max(v for _, v in self.big) - min(v for _, v in self.big) >= 0.001:
+                self.big = self.big[-1:]
+            if self.big[-1][0] - self.big[0][0] >= ALT_CONFIRM:
                 for p_ in self.outs:
-                    p_["player"].shift(float(np.mean(self.big[-3:])))
+                    p_["player"].shift(float(np.mean([v for _, v in self.big])))
                 self.steps += 1
                 self.big = []
                 self.stage = "PULL-IN"
@@ -732,7 +867,8 @@ class Tracker:
         return dict(stage=self.stage, e_ms=None if e is None else e * 1000, q=q,
                     p_ppm=-P * 1e6, i_ppm=-self.I * 1e6, f_ppm=-u * 1e6, delay=delay,
                     coast=self.coast, updates=self.updates, steps=self.steps,
-                    kp=kp, ki=ki, **view)
+                    candidate_seconds=0.0 if self.alt_since is None else self.alt_seen - self.alt_since,
+                    candidate_q=self.alt_quality, kp=kp, ki=ki, **view)
 
 
 def sync_loop(eng, get_lib, cfg, stop, resync, report):
@@ -1469,7 +1605,7 @@ Display while the Mac plays with the phone:
   error  -2 ms |-----o-----| +2 ms   phone time minus Mac time. o in the centre = synchronised
   P, I, f          proportional term, integral term and rate command, ppm of Mac speed
   q                detector quality (peak / median). The loop coasts if q < 25
-  HOLD             error step > 3 ms after LOCK: the loop waits 3 updates, then steps the playback
+  HOLD             error step > 3 ms after LOCK: the loop waits 15 seconds before stepping
   match            detector output from -5 ms to +5 ms. One narrow peak = good match
   mic / file       level in 8 bands, 200-3800 Hz: what the microphone hears, and the file"""
 COMMANDS = ["/load", "/play", "/tracks", "/analysis", "/analyze", "/instruments", "/add", "/remove", "/level", "/layers", "/sync", "/resync", "/stop", "/track", "/gain", "/loop",

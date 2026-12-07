@@ -23,6 +23,23 @@ struct MixerOutput: Decodable, Hashable {
     var muted: Bool
 }
 
+struct MixerWaveform: Decodable {
+    let played: [Double]
+    let mic: [Double]
+    let seconds: Double
+}
+
+struct MixerDetector: Decodable {
+    let correlation: [Double]
+    let micBands: [Double]
+    let referenceBands: [Double]
+    let quality: Double?
+    let minQuality: Double
+    let candidateSeconds: Double
+    let candidateQuality: Double?
+    let envelopeBands: [Double]?
+}
+
 struct MixerSnapshot {
     var tracks: [MixerTrack] = []
     var devices: [MixerDevice] = []
@@ -32,7 +49,10 @@ struct MixerSnapshot {
     var position = 0.0, duration = 0.0, volume = 1.0, motionDepth = 0.0, motionPeriod = 45.0
     var layerLevel = 1.0, pan = 0.0, phase = 0.0
     var errorMs: Double?
+    var waveform: MixerWaveform?
+    var detector: MixerDetector?
     var muted = false, layerEnabled = false, layerReady = false, indexing = false
+    var repeatTrack = false
     var speakerLevels: [Double] = []
 
     mutating func update(_ data: MixerUpdate) {
@@ -44,10 +64,13 @@ struct MixerSnapshot {
         trackPath = data.trackPath ?? trackPath
         syncStage = data.syncStage ?? syncStage
         errorMs = data.errorMs
+        waveform = data.waveform
+        detector = data.detector
         position = data.position ?? position
         duration = data.duration ?? duration
         volume = data.volume ?? volume
         muted = data.muted ?? muted
+        repeatTrack = data.repeatTrack ?? repeatTrack
         motionDepth = data.motionDepth ?? motionDepth
         motionPeriod = data.motionPeriod ?? motionPeriod
         layerLevel = data.layerLevel ?? layerLevel
@@ -68,8 +91,10 @@ struct MixerUpdate: Decodable {
     var outputs: [MixerOutput]?
     var state, track, trackPath, syncStage, libraryPath, suggestedLibrary, layerName: String?
     var position, duration, errorMs, volume, motionDepth, motionPeriod, layerLevel, pan, phase: Double?
-    var muted, layerEnabled, layerReady, indexing: Bool?
+    var muted, layerEnabled, layerReady, indexing, repeatTrack: Bool?
     var speakerLevels: [Double]?
+    var waveform: MixerWaveform?
+    var detector: MixerDetector?
 }
 
 private struct BridgeEvent: Decodable {

@@ -19,5 +19,5 @@ instrument_levels: {}
 layer_level: 1.0
 speaker_trim_ms: {}
 calibration_ms:
-  MacBook Pro Microphone|MacBook Pro Speakers: 90.67
+  MacBook Pro Microphone|MacBook Pro Speakers: 68.902
   MacBook Pro Microphone|DELL U4323QE: 106.03029100457206

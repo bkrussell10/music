@@ -72,6 +72,8 @@ class Bridge:
         self.depth = bounded(self.saved_mix.get("depth", 0.16))
         self.period = bounded(self.saved_mix.get("period", 45), 10, 180)
         self.enabled = bool(self.saved_mix.get("shaker", False))
+        self.repeat_track = bool(self.saved_mix.get("repeat_track", False))
+        self.waveform_seconds = 15.0
         self.app.layer_level = bounded(self.saved_mix.get("level", self.app.layer_level))
         self.speakers = dict(self.saved_mix.get("speakers", {}))
         self.app.attach_layers = self.attach_layers
@@ -101,6 +103,7 @@ class Bridge:
     def save(self):
         self.saved_mix.update(volume=self.volume, muted=self.muted, depth=self.depth,
                               period=self.period, shaker=self.enabled, level=self.app.layer_level,
+                              repeat_track=self.repeat_track,
                               speakers=self.speakers)
         self.app.save()
 
@@ -291,6 +294,8 @@ class Bridge:
         def transport():
             try:
                 target(*args)
+                while action == "play" and self.repeat_track and not app.stop.is_set():
+                    target(app.eng, ent, app.cfg, app.stop, app.report, 0.0)
             except Exception as error:
                 for output in list(app.outs):
                     output["player"].stop()
@@ -312,6 +317,11 @@ class Bridge:
         elif action == "stop":
             self.cancel_job()
             self.stop_audio()
+        elif action == "repeat":
+            self.repeat_track = bool(msg["value"])
+            self.save()
+        elif action == "waveform_range":
+            self.waveform_seconds = bounded(msg["value"], 1, 25)
         elif action == "calibrate":
             self.cancel_job()
             self.stop_audio()
@@ -406,11 +416,20 @@ class Bridge:
         tracking = app.trk if ent and app.mode == "sync" else {}
         stage = tracking.get("stage") or ("PULL-IN" if ent and app.info.get("tracking") else
                                           "ACQUIRE" if app.state in ("listening", "matching") else "")
+        waveform = app.eng.waveform(self.waveform_seconds) if app.eng and app.streams and app.mode == "sync" else None
+        detector = None
+        if tracking.get("correlation") is not None:
+            detector = dict(correlation=tracking["correlation"].tolist(),
+                            micBands=tracking["mic"].tolist(), referenceBands=tracking["file"].tolist(),
+                            quality=tracking.get("q"), minQuality=app.cfg["min_q"],
+                            candidateSeconds=tracking.get("candidate_seconds", 0),
+                            candidateQuality=tracking.get("candidate_q"),
+                            envelopeBands=tracking.get("envelope_bands"))
         return dict(state=self.busy or app.state, track=ent["name"] if ent else "",
                     trackPath=ent["path"] if ent else "", position=pos, duration=duration,
                     libraryPath=self.library_path, suggestedLibrary=self.suggested_library,
                     indexing=self.busy == "indexing", outputs=outputs, syncStage=stage,
-                    errorMs=tracking.get("e_ms"), muted=self.muted, volume=self.volume,
+                    errorMs=tracking.get("e_ms"), waveform=waveform, detector=detector, repeatTrack=self.repeat_track, muted=self.muted, volume=self.volume,
                     motionDepth=self.depth, motionPeriod=self.period, layerEnabled=self.enabled,
                     layerReady=layer_ready,
                     layerLevel=app.layer_level, layerName="Shaker", pan=pan, phase=phase, speakerLevels=levels)
